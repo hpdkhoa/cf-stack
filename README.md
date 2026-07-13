@@ -1,6 +1,5 @@
 <body>
 <main>
-  <div class="eyebrow">Operations Manual</div>
   <h1>cf-stack</h1>
   <p class="lede">A three-layer toolset for putting self-hosted products behind one
   Cloudflare Tunnel — <em>scan</em> any source repo, <em>check</em> what it would publish,
