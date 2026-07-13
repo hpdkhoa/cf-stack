@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""
+cfr — cf-remote: Zero-Trust remote access (SSH / browser RDP / browser VNC).
+
+Every hostname cfr creates sits behind a Cloudflare Access allow-list —
+nothing answers to the whole internet, and cfr refuses to run without
+at least one --allow EMAIL.
+
+  cfr ssh NAME --hostname ssh.example.com --allow you@example.com
+      cft ingress (ssh://localhost:22) + Access app. Client connects with
+      `cloudflared access ssh` (printed as a ready ~/.ssh/config block).
+
+  cfr rdp NAME --ip 10.0.0.5 --domain rdp.example.com --allow you@example.com
+      Browser-based RDP (Access for Infrastructure): tunnel CIDR route ->
+      infrastructure target -> proxied DNS -> Access app with target criteria.
+
+  cfr vnc NAME --ip 10.0.0.5 --domain vnc.example.com --allow you@example.com
+      Browser-based VNC. NOTE: VNC does NOT use targets (the API rejects
+      target contexts for vnc apps) — it is an ingress route
+      (domain -> vnc://IP:PORT, written via cft) + an Access app of type vnc.
+
+  cfr list / cfr remove NAME [--ip IP] [--force] / cfr doctor
+
+Conflict handling (--on-conflict, default: reuse):
+  reuse     adopt the existing object and continue    (non-destructive)
+  recreate  delete the existing object, create fresh  (cfr-owned only*)
+  abort     stop at the first conflict
+  ask       prompt per conflict: [r]euse / [d]elete & recreate / [a]bort
+*cfr never deletes a route/record/app it did not create (routes & DNS are
+ tagged with a `cfr:NAME` comment; apps carry the `cfr-` name prefix) unless
+ --force is given. Targets cannot carry tags, so deleting an existing target
+ always requires --force, except in `remove` when you name it explicitly.
+
+Token (in ~/.cloudflared/.env, same file cft uses) needs, besides
+Zone:DNS:Edit — all under the ACCOUNT scope dropdown in the token editor:
+  Account · Access: Apps and Policies : Edit
+  Account · Zero Trust                : Edit   (covers infrastructure Targets)
+  Account · Cloudflare Tunnel         : Edit   (covers CIDR routes)
+"""
+
+import argparse, json, os, re, subprocess, sys, urllib.request, urllib.error
+from pathlib import Path
+
+API = "https://api.cloudflare.com/client/v4"
+CF_DIR = Path.home() / ".cloudflared"
+ENV_FILE = CF_DIR / ".env"
+CONFIG = CF_DIR / "config.yml"
+
+BOLD, DIM, GREEN, RED, YELLOW, RESET = "\033[1m", "\033[2m", "\033[32m", "\033[31m", "\033[33m", "\033[0m"
+def ok(m):   print(f"{GREEN}✓{RESET} {m}")
+def warn(m): print(f"{YELLOW}!{RESET} {m}")
+def die(m):  print(f"{RED}✗{RESET} {m}", file=sys.stderr); sys.exit(1)
+
+# ─── token / API plumbing ────────────────────────────────────────────────
+def load_env() -> dict:
+    env = {}
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text().splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    return env
+
+def get_token() -> str:
+    tok = load_env().get("CLOUDFLARE_API_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN")
+    if not tok:
+        die(f"CLOUDFLARE_API_TOKEN not set. Add to {ENV_FILE} or export it.\n"
+            "  cfr needs Zone:DNS:Edit + Account-scoped: Access Apps and Policies:Edit,\n"
+            "  Zero Trust:Edit, Cloudflare Tunnel:Edit (set the scope dropdown to Account).")
+    return tok
+
+def cf_soft(method: str, path: str, token: str, body: dict | None = None):
+    """One API call. Returns (result, None) on success, (None, 'errors...') on failure."""
+    req = urllib.request.Request(API + path, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Content-Type", "application/json")
+    data = json.dumps(body).encode() if body is not None else None
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=30) as r:
+            payload = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.load(e)
+        except Exception:
+            return None, f"HTTP {e.code}"
+        errs = "; ".join(f"[{x.get('code')}] {x.get('message')}" for x in payload.get("errors", []))
+        return None, errs or f"HTTP {e.code}"
+    if not payload.get("success", False):
+        errs = "; ".join(f"[{x.get('code')}] {x.get('message')}" for x in payload.get("errors", []))
+        return None, errs or "unknown error"
+    return payload.get("result"), None
+
+def cf(method: str, path: str, token: str, body: dict | None = None):
+    """Hard variant: dies with the API's own error text."""
+    result, err = cf_soft(method, path, token, body)
+    if err:
+        die(f"API {method} {path} → {err}")
+    return result
+
+def account_id(token: str, override: str | None) -> str:
+    if override:
+        return override
+    accts = cf("GET", "/accounts", token) or []
+    if not accts:
+        die("Token can list no accounts — add Account-scoped permissions.")
+    if len(accts) > 1:
+        names = "\n".join(f"  {a['id']}  {a['name']}" for a in accts)
+        die(f"Token sees multiple accounts — pass --account ID:\n{names}")
+    return accts[0]["id"]
+
+def tunnel_id() -> str:
+    if CONFIG.exists():
+        m = re.search(r"^tunnel:\s*([0-9a-f-]{36})", CONFIG.read_text(), re.M)
+        if m:
+            return m.group(1)
+    die(f"No tunnel id found in {CONFIG}. Run `cft init` first.")
+
+def resolve_zone(host: str, token: str) -> dict:
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        candidate = ".".join(parts[i:])
+        zones = cf("GET", f"/zones?name={candidate}", token)
+        if zones:
+            return zones[0]
+    die(f"No Cloudflare zone found for '{host}'.")
+
+def allow_policy(name: str, emails: list[str]) -> dict:
+    return {"name": f"{name}-allow", "decision": "allow", "precedence": 1,
+            "include": [{"email": {"email": e}} for e in emails]}
+
+def plan_print(calls: list[tuple]):
+    print(f"{BOLD}plan — nothing written. The API calls would be:{RESET}")
+    for method, path, body in calls:
+        base = "" if method.startswith("(") else API
+        print(f"\n{DIM}{method} {base}{path}{RESET}")
+        if body is not None:
+            print(json.dumps(body, indent=2))
+
+def targets_list(result):
+    """The targets endpoint has returned both bare lists and {'targets': [...]}."""
+    if isinstance(result, dict):
+        return result.get("targets", result.get("result", [])) or []
+    return result or []
+
+def target_ip(t) -> str:
+    return (((t.get("ip") or {}).get("ipv4") or {}).get("ip_addr", ""))
+
+# ─── conflict engine ─────────────────────────────────────────────────────
+def resolve_conflict(args, label: str, existing, is_ours: bool,
+                     delete_fn, create_fn, reuse_note: str):
+    """Existing object found. Apply --on-conflict. Returns True if (re)created,
+    False if the existing object was reused."""
+    strat = args.on_conflict
+    if strat == "ask":
+        while True:
+            choice = input(f"{YELLOW}?{RESET} {label} already exists — "
+                           f"[r]euse / [d]elete & recreate / [a]bort: ").strip().lower()
+            if choice in ("r", "d", "a"):
+                strat = {"r": "reuse", "d": "recreate", "a": "abort"}[choice]
+                break
+    if strat == "abort":
+        die(f"{label} already exists (--on-conflict abort).")
+    if strat == "reuse":
+        warn(f"{label} already exists — reusing it. {reuse_note}".rstrip())
+        return False
+    # recreate
+    if not is_ours and not args.force:
+        die(f"{label} exists but was not created by cfr — refusing to delete it.\n"
+            f"  Re-run with --force to override, or use --on-conflict reuse.")
+    delete_fn()
+    warn(f"{label}: deleted existing ({'cfr-owned' if is_ours else '--force'}).")
+    create_fn()
+    return True
+
+def failure_hint(name: str, created: list, ip: str | None):
+    if created:
+        print(f"\n{YELLOW}Partial run — these objects were created before the failure:{RESET}",
+              file=sys.stderr)
+        for c in created:
+            print(f"  • {c}", file=sys.stderr)
+        tail = f" --ip {ip}" if ip else ""
+        print(f"{DIM}Clean up with:  cfr remove {name}{tail}   (add --force for non-cfr objects){RESET}",
+              file=sys.stderr)
+
+# ─── cfr ssh ─────────────────────────────────────────────────────────────
+def make_access_app(args, token, acct, domain, app_body, created):
+    existing = cf("GET", f"/accounts/{acct}/access/apps?domain={domain}", token) or []
+    def create():
+        cf("POST", f"/accounts/{acct}/access/apps", token, app_body)
+        created.append(f"Access app {app_body['name']} on {domain}")
+        ok(f"Access app on {domain} — allows only {', '.join(args.allow)}")
+    if existing:
+        app = existing[0]
+        resolve_conflict(args, f"Access app for {domain}", app,
+                         str(app.get("name", "")).startswith("cfr-"),
+                         lambda: cf("DELETE", f"/accounts/{acct}/access/apps/{app['id']}", token),
+                         create, "Its existing policies stay in effect.")
+    else:
+        create()
+
+def cmd_ssh(args):
+    if not args.allow:
+        die("--allow EMAIL is required: an Access app with no allow-list locks everyone out,\n"
+            "  and skipping the app would answer to the whole internet. Neither is what you want.")
+    hostname, port = args.hostname, args.port
+    app_body = {"name": f"cfr-ssh-{args.name}", "type": "self_hosted",
+                "domain": hostname, "session_duration": args.session,
+                "app_launcher_visible": True,
+                "policies": [allow_policy(f"cfr-ssh-{args.name}", args.allow)]}
+    if args.plan:
+        plan_print([("(cft)", f" add {args.name} --route {hostname}=ssh://localhost:{port}", None),
+                    ("POST", "/accounts/{account}/access/apps", app_body)])
+        return
+    token = get_token()
+    created = []
+    try:
+        r = subprocess.run(["cft", "add", args.name, "--route", f"{hostname}=ssh://localhost:{port}"],
+                           capture_output=True, text=True)
+        print(r.stdout, end="")
+        if r.returncode != 0:
+            die(f"cft add failed:\n{r.stderr or r.stdout}\n"
+                "  (is cft installed and patched to accept ssh:// routes?)")
+        created.append(f"cft ingress route {hostname}")
+        acct = account_id(token, args.account)
+        make_access_app(args, token, acct, hostname, app_body, created)
+    except SystemExit:
+        failure_hint(args.name, created, None)
+        raise
+    print(f"""
+{BOLD}Client machine setup (once):{RESET}
+  1. Install cloudflared.
+  2. Add to ~/.ssh/config:
+
+     Host {hostname}
+       ProxyCommand cloudflared access ssh --hostname %h
+       User {args.user or '<unix-user>'}
+
+  3. ssh {hostname}
+     A browser window authenticates you against the Access policy first;
+     only then does SSH traffic flow. Port 22 is never exposed.""")
+
+# ─── cfr rdp — Access for Infrastructure (targets) ───────────────────────
+def cmd_rdp(args):
+    if not args.allow:
+        die("--allow EMAIL is required — browser-based RDP apps are deny-by-default;\n"
+            "  without an allow policy nobody (including you) gets in.")
+    ip, domain, port = args.ip, args.domain, args.port
+    target_name = args.target_name or args.name
+    tid = tunnel_id() if not args.plan else "<tunnel-id>"
+    route_body  = {"network": f"{ip}/32", "tunnel_id": tid, "comment": f"cfr:{args.name}"}
+    target_body = {"hostname": target_name, "ip": {"ipv4": {"ip_addr": ip}}}
+    dns_body = {"type": "CNAME", "name": domain, "content": f"{tid}.cfargotunnel.com",
+                "proxied": True, "comment": f"cfr:{args.name}"}
+    def app_for(tname):
+        return {"name": f"cfr-rdp-{args.name}", "type": "rdp",
+                "domain": domain, "session_duration": args.session,
+                "app_launcher_visible": True,
+                "target_criteria": [{"target_attributes": {"hostname": [tname]},
+                                     "port": port, "protocol": "RDP"}],
+                "policies": [allow_policy(f"cfr-rdp-{args.name}", args.allow)]}
+    if args.plan:
+        plan_print([("POST", "/accounts/{account}/teamnet/routes", route_body),
+                    ("POST", "/accounts/{account}/infrastructure/targets", target_body),
+                    ("POST", "/zones/{zone}/dns_records", dns_body),
+                    ("POST", "/accounts/{account}/access/apps", app_for(target_name))])
+        return
+    token = get_token()
+    acct = account_id(token, args.account)
+    created = []
+    try:
+        # 1) tunnel CIDR route — uniqueness key: the /32 network
+        routes = cf("GET", f"/accounts/{acct}/teamnet/routes?network_subset={ip}/32", token) or []
+        def mk_route():
+            cf("POST", f"/accounts/{acct}/teamnet/routes", token, route_body)
+            created.append(f"tunnel route {ip}/32")
+            ok(f"tunnel route {ip}/32 → tunnel {tid[:8]}…")
+        if routes:
+            rt = routes[0]
+            resolve_conflict(args, f"tunnel route {ip}/32", rt,
+                             str(rt.get("comment", "")).startswith("cfr:"),
+                             lambda: cf("DELETE", f"/accounts/{acct}/teamnet/routes/{rt['id']}", token),
+                             mk_route, "Any tunnel route to the IP works.")
+        else:
+            mk_route()
+        # 2) infrastructure target — TRUE uniqueness key: IP (+vnet), not hostname
+        all_t = targets_list(cf("GET", f"/accounts/{acct}/infrastructure/targets?per_page=100", token))
+        by_ip   = [t for t in all_t if target_ip(t) == ip]
+        by_name = [t for t in all_t if t.get("hostname") == target_name]
+        def mk_target():
+            cf("POST", f"/accounts/{acct}/infrastructure/targets", token, target_body)
+            created.append(f"target {target_name} ({ip})")
+            ok(f"target '{target_name}' → {ip}")
+        effective_target = target_name
+        if by_ip:
+            t = by_ip[0]
+            reused = not resolve_conflict(
+                args, f"target '{t.get('hostname')}' owning {ip}", t,
+                False,  # targets carry no tag — deleting always needs --force
+                lambda: cf("DELETE", f"/accounts/{acct}/infrastructure/targets/{t['id']}", token),
+                mk_target,
+                f"The app will reference '{t.get('hostname')}' instead of '{target_name}'.")
+            if reused:
+                effective_target = t.get("hostname")
+        elif by_name:
+            t = by_name[0]
+            resolve_conflict(args, f"target name '{target_name}' (different IP {target_ip(t)})", t,
+                             False,
+                             lambda: cf("DELETE", f"/accounts/{acct}/infrastructure/targets/{t['id']}", token),
+                             mk_target, "Target names may be shared; continuing.")
+        else:
+            mk_target()
+        # 3) DNS
+        zone = resolve_zone(domain, token)
+        recs = cf("GET", f"/zones/{zone['id']}/dns_records?name={domain}", token) or []
+        def mk_dns():
+            cf("POST", f"/zones/{zone['id']}/dns_records", token, dns_body)
+            created.append(f"DNS {domain}")
+            ok(f"DNS: {domain} → {tid}.cfargotunnel.com (proxied)")
+        if recs:
+            rec = recs[0]
+            resolve_conflict(args, f"DNS record {domain}", rec,
+                             str(rec.get("comment") or "").startswith("cfr:"),
+                             lambda: cf("DELETE", f"/zones/{zone['id']}/dns_records/{rec['id']}", token),
+                             mk_dns, "Any valid record works; the RDP proxy routes by target.")
+        else:
+            mk_dns()
+        # 4) Access app with browser rendering RDP
+        make_access_app(args, token, acct, domain, app_for(effective_target), created)
+    except SystemExit:
+        failure_hint(args.name, created, ip)
+        raise
+    print(f"""
+{BOLD}Connect:{RESET} App Launcher (https://<team>.cloudflareaccess.com) → authenticate
+→ '{effective_target}' tile → log in with the machine's own credentials.
+No RDP client, no exposed 3389 — deny by default.
+Prerequisite: an RDP server at {ip}:{port} (Windows: built-in; Linux: xrdp).""")
+
+# ─── cfr vnc — ingress route + vnc app (NO targets: API rejects them) ────
+def cmd_vnc(args):
+    if not args.allow:
+        die("--allow EMAIL is required — browser-based VNC apps are deny-by-default;\n"
+            "  without an allow policy nobody (including you) gets in.")
+    ip, domain, port = args.ip, args.domain, args.port
+    app_body = {"name": f"cfr-vnc-{args.name}", "type": "vnc",
+                "domain": domain, "session_duration": args.session,
+                "app_launcher_visible": True,
+                "policies": [allow_policy(f"cfr-vnc-{args.name}", args.allow)]}
+    if args.plan:
+        plan_print([("(cft)", f" add {args.name} --route {domain}=vnc://{ip}:{port}", None),
+                    ("POST", "/accounts/{account}/access/apps", app_body)])
+        return
+    token = get_token()
+    created = []
+    try:
+        r = subprocess.run(["cft", "add", args.name, "--route", f"{domain}=vnc://{ip}:{port}"],
+                           capture_output=True, text=True)
+        print(r.stdout, end="")
+        if r.returncode != 0:
+            die(f"cft add failed:\n{r.stderr or r.stdout}")
+        created.append(f"cft ingress route {domain} → vnc://{ip}:{port}")
+        acct = account_id(token, args.account)
+        make_access_app(args, token, acct, domain, app_body, created)
+    except SystemExit:
+        failure_hint(args.name, created, None)
+        raise
+    print(f"""
+{BOLD}Connect:{RESET} App Launcher → authenticate → open https://{domain} →
+enter the VNC server password. Your desktop renders in the browser tab.
+
+{BOLD}Server-side: make the GUI show YOUR real desktop{RESET}
+Two different setups — pick by what you want to see:
+
+  A) Mirror the box's actual screen — x11vnc on display :0
+     sudo apt install x11vnc
+     x11vnc -storepasswd                     # set the VNC password once
+     x11vnc -display :0 -auth guess -forever -loop \\
+            -rfbauth ~/.vnc/passwd -rfbport {port} -listen {ip}
+     You see and control the same session as sitting at the machine.
+
+  B) Headless box (no monitor/session) — TigerVNC virtual desktop
+     sudo apt install tigervnc-standalone-server && vncserver :1
+     A fresh desktop on port 5901 (then pass --port 5901 to cfr vnc).
+
+{BOLD}Keep it closed except through Cloudflare:{RESET} always set a VNC password
+(the browser session prompts for it), and firewall the port from everything
+external, e.g.  sudo ufw deny {port}  — the tunnel egress is local, so
+cloudflared still reaches it; nothing outside can.""")
+
+# ─── list / remove / doctor ──────────────────────────────────────────────
+def cmd_list(args):
+    token = get_token()
+    acct = account_id(token, args.account)
+    apps = [a for a in (cf("GET", f"/accounts/{acct}/access/apps", token) or [])
+            if str(a.get("name", "")).startswith("cfr-")]
+    items = targets_list(cf("GET", f"/accounts/{acct}/infrastructure/targets?per_page=100", token))
+    print(f"{BOLD}cfr-managed Access apps{RESET}")
+    for a in apps or []:
+        print(f"  {a['name']:<28} {a.get('domain','')}  ({a.get('type')})")
+    if not apps:
+        print(f"  {DIM}none{RESET}")
+    print(f"{BOLD}infrastructure targets{RESET}")
+    for t in items or []:
+        print(f"  {t.get('hostname','?'):<28} {target_ip(t) or '?'}")
+    if not items:
+        print(f"  {DIM}none{RESET}")
+
+def cmd_remove(args):
+    token = get_token()
+    acct = account_id(token, args.account)
+    removed = 0
+    # Access apps: ours by prefix
+    for a in (cf("GET", f"/accounts/{acct}/access/apps", token) or []):
+        if a.get("name") in (f"cfr-ssh-{args.name}", f"cfr-rdp-{args.name}", f"cfr-vnc-{args.name}"):
+            cf("DELETE", f"/accounts/{acct}/access/apps/{a['id']}", token)
+            ok(f"removed Access app {a['name']}")
+            removed += 1
+    # Targets: explicit name match = user intent; --ip match on other names needs --force
+    items = targets_list(cf("GET", f"/accounts/{acct}/infrastructure/targets?per_page=100", token))
+    for t in items:
+        named = t.get("hostname") == args.name
+        ip_hit = args.ip and target_ip(t) == args.ip
+        if named or ip_hit:
+            if not named and not args.force:
+                warn(f"target '{t.get('hostname')}' owns {args.ip} but isn't named "
+                     f"'{args.name}' — skipping (use --force to delete).")
+                continue
+            cf("DELETE", f"/accounts/{acct}/infrastructure/targets/{t['id']}", token)
+            ok(f"removed target {t.get('hostname')} ({target_ip(t)})")
+            removed += 1
+    # Tunnel routes: cfr-tagged freely; untagged --ip routes need --force
+    routes = cf("GET", f"/accounts/{acct}/teamnet/routes?per_page=100", token) or []
+    for rt in routes:
+        tagged = rt.get("comment") == f"cfr:{args.name}"
+        ip_hit = args.ip and rt.get("network") == f"{args.ip}/32"
+        if tagged or ip_hit:
+            if not tagged and not args.force:
+                warn(f"route {rt.get('network')} isn't tagged cfr:{args.name} — "
+                     f"skipping (use --force to delete).")
+                continue
+            cf("DELETE", f"/accounts/{acct}/teamnet/routes/{rt['id']}", token)
+            ok(f"removed tunnel route {rt.get('network')}")
+            removed += 1
+    if not removed:
+        warn(f"nothing removable found for '{args.name}'"
+             + (f" / {args.ip}" if args.ip else "") + ".")
+    warn(f"ingress routes (ssh/vnc) are cft's: run `cft remove {args.name}` to clear them;\n"
+         f"  DNS records tagged cfr:{args.name} can be deleted in the dashboard or via cft sync.")
+
+def cmd_doctor(args):
+    token = get_token()
+    acct = account_id(token, args.account)
+    labels = ["accounts list (token valid)", "Access apps read",
+              "infrastructure targets read", "tunnel routes read"]
+    paths = ["/accounts", f"/accounts/{acct}/access/apps",
+             f"/accounts/{acct}/infrastructure/targets", f"/accounts/{acct}/teamnet/routes"]
+    healthy = True
+    for label, path in zip(labels, paths):
+        _, err = cf_soft("GET", path, token)
+        if err:
+            healthy = False
+            warn(f"{label} — {err}")
+        else:
+            ok(label)
+    print()
+    if healthy:
+        ok("token has every permission cfr needs (writes assumed if reads pass).")
+    else:
+        warn("add the missing ACCOUNT-scoped permissions in the token editor: "
+             "Access: Apps and Policies (Edit), Zero Trust (Edit), Cloudflare Tunnel (Edit).")
+    if CONFIG.exists() and re.search(r"^tunnel:", CONFIG.read_text(), re.M):
+        ok(f"tunnel configured in {CONFIG}")
+    else:
+        warn(f"no tunnel in {CONFIG} — run `cft init`")
+
+# ─── CLI ─────────────────────────────────────────────────────────────────
+def add_common(s, ip_help=None):
+    s.add_argument("--allow", action="append", default=[], metavar="EMAIL",
+                   help="email allowed through Access (repeatable, required)")
+    s.add_argument("--session", default="24h", help="Access session duration (default 24h)")
+    s.add_argument("--on-conflict", choices=["reuse", "recreate", "abort", "ask"],
+                   default="reuse", help="what to do when an object already exists (default reuse)")
+    s.add_argument("--force", action="store_true",
+                   help="allow recreate to delete objects cfr did not create")
+    s.add_argument("--plan", action="store_true", help="print API calls, write nothing")
+
+def main():
+    p = argparse.ArgumentParser(prog="cfr",
+        description="Zero-Trust remote access for cf-stack: Access-gated SSH, browser RDP, browser VNC.")
+    p.add_argument("--account", help="Cloudflare account ID (needed only if the token sees several)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("ssh", help="Publish SSH behind a Cloudflare Access allow-list")
+    s.add_argument("name")
+    s.add_argument("--hostname", required=True, help="public hostname, e.g. ssh.example.com")
+    s.add_argument("--port", type=int, default=22, help="local sshd port (default 22)")
+    s.add_argument("--user", help="unix user to show in the printed ssh config")
+    add_common(s)
+    s.set_defaults(func=cmd_ssh)
+
+    s = sub.add_parser("rdp", help="Publish browser-based RDP (Access for Infrastructure)")
+    s.add_argument("name")
+    s.add_argument("--ip", required=True, help="host IP reachable from cloudflared (LAN IP, not 127.0.0.1)")
+    s.add_argument("--domain", required=True, help="access domain, e.g. rdp.example.com")
+    s.add_argument("--port", type=int, default=3389)
+    s.add_argument("--target-name", help="target hostname label (default: NAME)")
+    add_common(s)
+    s.set_defaults(func=cmd_rdp)
+
+    s = sub.add_parser("vnc", help="Publish browser-based VNC (ingress + vnc app — no targets)")
+    s.add_argument("name")
+    s.add_argument("--ip", required=True, help="the box's LAN IP (goes into the vnc:// ingress service)")
+    s.add_argument("--domain", required=True, help="access domain, e.g. vnc.example.com")
+    s.add_argument("--port", type=int, default=5900, help="5900 = x11vnc real display; 5901 = TigerVNC :1")
+    add_common(s)
+    s.set_defaults(func=cmd_vnc)
+
+    s = sub.add_parser("list", help="Show cfr-managed apps and targets"); s.set_defaults(func=cmd_list)
+    s = sub.add_parser("remove", help="Tear down apps, targets, routes for NAME")
+    s.add_argument("name")
+    s.add_argument("--ip", help="also match targets/routes by this IP")
+    s.add_argument("--force", action="store_true", help="delete matching objects cfr did not create")
+    s.set_defaults(func=cmd_remove)
+    s = sub.add_parser("doctor", help="Verify token permissions"); s.set_defaults(func=cmd_doctor)
+
+    args = p.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""
+cfd — Cloudflare Discover
+
+Reads a source-code tree and infers the services it would expose: their kind
+(spring | go | react | react-native | compose | k8s), their listening ports,
+and (when the source declares them) the hostnames they want.
+
+Writes either:
+  - a `cft.yaml` "product spec" — a structured, reviewable plan
+  - a shell script of `cft add ...` commands
+  - an `infra/.env` file compatible with the existing web-custom convention,
+    consumable by `cfb` (cf-bridge)
+
+Operations:
+  cfd scan PATH [--json]                       inspect a single source tree
+  cfd scan-many ROOT [--json]                  inspect every subdir of ROOT
+  cfd emit PATH --format {yaml,sh,env} [-o F]  inspect + write a config
+  cfd doctor                                   sanity checks
+
+What it never does:
+  - run the user's build, package manager, or compiler
+  - guess hostnames it didn't read; it asks the user to fill them in
+  - call Cloudflare. That's `cft sync` / `cfb plan`'s job.
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+from typing import Optional
+
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write(
+        "PyYAML not installed. Install with one of:\n"
+        "  sudo apt install python3-yaml\n"
+        "  pip3 install pyyaml\n"
+    )
+    sys.exit(1)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Pretty printing
+# ────────────────────────────────────────────────────────────────────────
+def _c(code): return f"\033[{code}m" if sys.stdout.isatty() else ""
+RESET, BOLD, DIM = _c(0), _c(1), _c(2)
+RED, GREEN, YELLOW, BLUE, CYAN = _c(31), _c(32), _c(33), _c(34), _c(36)
+
+def info(msg): print(f"{BOLD}{msg}{RESET}")
+def ok(msg):   print(f"{GREEN}✓{RESET} {msg}")
+def warn(msg): print(f"{YELLOW}!{RESET} {msg}")
+def bad(msg):  print(f"{RED}✗{RESET} {msg}")
+def hint(msg): print(f"  {DIM}{msg}{RESET}")
+def die(msg, code=1):
+    print(f"{RED}✗{RESET} {msg}", file=sys.stderr); sys.exit(code)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Data model
+# ────────────────────────────────────────────────────────────────────────
+@dataclass
+class Port:
+    """A listening port found in source."""
+    number: int
+    kind: str              # "frontend" | "backend" | "db" | "unknown"
+    source: str            # human-readable origin: "application.yml:server.port"
+    confidence: str        # "high" | "medium" | "low"
+
+@dataclass
+class Hostname:
+    """A hostname declared in source (Ingress rule, env var, etc.)."""
+    host: str
+    target_port: Optional[int]   # which detected port this hostname routes to
+    source: str
+    confidence: str
+
+@dataclass
+class Service:
+    """One detectable service inside a project."""
+    name: str                              # e.g. "backend", "frontend", "api"
+    kind: str                              # "spring" | "go" | "react" | ...
+    ports: list[Port] = field(default_factory=list)
+    hostnames: list[Hostname] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)   # files that proved this service
+
+@dataclass
+class Project:
+    """A single source tree containing one or more services."""
+    name: str
+    root: str
+    services: list[Service] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Common file walk — bounded, ignores junk dirs
+# ────────────────────────────────────────────────────────────────────────
+IGNORE_DIRS = {
+    ".git", "node_modules", "target", "build", "dist", ".gradle",
+    ".idea", ".vscode", "venv", ".venv", "__pycache__", ".next", ".nuxt",
+    "coverage", ".pytest_cache", "vendor", ".mvn",
+}
+
+def walk(root: Path, max_depth: int = 8):
+    """Yield every regular file under root, ignoring junk dirs and bounded by depth."""
+    root = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = len(Path(dirpath).relative_to(root).parts)
+        if depth >= max_depth:
+            dirnames[:] = []
+        # Filter ignored directories in place (os.walk respects this)
+        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
+        for f in filenames:
+            yield Path(dirpath) / f
+
+
+def read_text(p: Path, max_bytes: int = 2_000_000) -> str:
+    """Read a file safely; return '' on any error or if it's too big."""
+    try:
+        if p.stat().st_size > max_bytes:
+            return ""
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — Spring Boot (Java/Kotlin)
+# ────────────────────────────────────────────────────────────────────────
+SPRING_PORT_RE = re.compile(
+    r"""(?xm)
+    ^\s*
+    (?:server\.port\s*[=:]\s*  |  \-Dserver\.port=  )
+    \s*(\d{2,5})
+    """
+)
+SPRING_PORT_YAML_RE = re.compile(
+    r"(?ms)^server:\s*\n(?:[ \t]+\w+:.*\n)*?[ \t]+port:\s*(\d{2,5})"
+)
+
+def detect_spring(root: Path) -> Optional[Service]:
+    pom = root / "pom.xml"
+    gradle = (root / "build.gradle").exists() or (root / "build.gradle.kts").exists()
+    # Spring fingerprint: pom.xml or gradle + an application properties/yml file
+    if not (pom.exists() or gradle):
+        return None
+
+    # Quick fingerprint: look for spring-boot in pom or build.gradle
+    fingerprint_text = ""
+    if pom.exists():
+        fingerprint_text = read_text(pom)
+    if not fingerprint_text and gradle:
+        for n in ("build.gradle", "build.gradle.kts"):
+            if (root / n).exists():
+                fingerprint_text = read_text(root / n)
+                break
+    if "spring-boot" not in fingerprint_text:
+        return None
+
+    svc = Service(name="backend", kind="spring")
+    if pom.exists():
+        svc.paths.append(str(pom.relative_to(root)))
+
+    # Scan for application[*].{properties,yml,yaml}
+    for f in walk(root, max_depth=6):
+        name = f.name
+        if not re.match(r"application(?:-[\w]+)?\.(properties|ya?ml)$", name):
+            continue
+        text = read_text(f)
+        if not text:
+            continue
+        if name.endswith(".properties"):
+            for m in SPRING_PORT_RE.finditer(text):
+                svc.ports.append(Port(int(m.group(1)), "backend",
+                                      f"{f.relative_to(root)}:server.port", "high"))
+        else:
+            for m in SPRING_PORT_YAML_RE.finditer(text):
+                svc.ports.append(Port(int(m.group(1)), "backend",
+                                      f"{f.relative_to(root)}:server.port", "high"))
+        svc.paths.append(str(f.relative_to(root)))
+
+    # No port found? Spring default is 8080.
+    if not svc.ports:
+        svc.ports.append(Port(8080, "backend", "spring-boot default", "low"))
+        svc.notes.append("No explicit server.port found; using Spring default 8080.")
+
+    return svc
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — Go HTTP server
+# ────────────────────────────────────────────────────────────────────────
+GO_LISTEN_RE = re.compile(
+    r"""(?x)
+    (?:
+        http\.ListenAndServe(?:TLS)?\s*\(\s*
+            ["`]:(\d{2,5})["`]                        # http.ListenAndServe(":8080", ...)
+      | net\.Listen\s*\(\s*["`]tcp["`]\s*,\s*
+            ["`]:(\d{2,5})["`]                        # net.Listen("tcp", ":8080")
+      | \.Run\s*\(\s*["`]:?(\d{2,5})["`]              # gin: r.Run(":8080") or .Run("8080")
+      | echo\.\w+\(\s*["`]:(\d{2,5})["`]              # echo.Start(":8080")
+      | \.Start\s*\(\s*["`]:(\d{2,5})["`]
+    )
+    """
+)
+GO_ADDR_VAR_RE = re.compile(
+    r"""(?x)
+    \b(?:addr|listenAddr|port|httpAddr)\s*[:=]+\s*
+    ["`]:?(\d{2,5})["`]
+    """
+)
+
+def detect_go(root: Path) -> Optional[Service]:
+    if not (root / "go.mod").exists():
+        return None
+    svc = Service(name="backend", kind="go")
+    svc.paths.append("go.mod")
+
+    # Module name → use last segment as a hint
+    gomod = read_text(root / "go.mod")
+    m = re.search(r"^module\s+(\S+)", gomod, re.MULTILINE)
+    if m:
+        svc.notes.append(f"module {m.group(1)}")
+
+    # Scan .go files for ListenAndServe-shaped calls
+    found = set()
+    for f in walk(root, max_depth=6):
+        if f.suffix != ".go":
+            continue
+        text = read_text(f)
+        if not text:
+            continue
+        for m in GO_LISTEN_RE.finditer(text):
+            for g in m.groups():
+                if g:
+                    found.add((int(g), str(f.relative_to(root)), "high"))
+                    break
+        # Lower-confidence: a port variable assignment with no obvious Listen call
+        if not any(p[1] == str(f.relative_to(root)) for p in found):
+            for m in GO_ADDR_VAR_RE.finditer(text):
+                found.add((int(m.group(1)), str(f.relative_to(root)) + ":addr=", "low"))
+
+    for port, source, conf in found:
+        svc.ports.append(Port(port, "backend", source, conf))
+
+    if not svc.ports:
+        svc.notes.append("No Listen/Run port found; Go binary's port may come from env.")
+    return svc
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — React (Vite or CRA) and React Native
+# ────────────────────────────────────────────────────────────────────────
+def _read_package_json(root: Path) -> Optional[dict]:
+    p = root / "package.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(read_text(p) or "{}")
+    except json.JSONDecodeError:
+        return None
+
+def detect_react(root: Path) -> Optional[Service]:
+    pkg = _read_package_json(root)
+    if not pkg:
+        return None
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+    is_native = "react-native" in deps or (root / "metro.config.js").exists()
+    is_react = "react" in deps or "react-dom" in deps
+    is_vite = "vite" in deps
+    is_cra = "react-scripts" in deps
+    is_next = "next" in deps
+
+    if is_native:
+        svc = Service(name="mobile", kind="react-native")
+        svc.paths.append("package.json")
+        # Metro defaults to 8081. This is dev-only; mobile apps don't get tunnelled.
+        svc.ports.append(Port(8081, "frontend", "metro default (dev only)", "low"))
+        svc.notes.append(
+            "React Native is a mobile app — typically NOT exposed via cloudflared. "
+            "Metro's dev port (8081) is included for awareness only."
+        )
+        return svc
+
+    if not (is_react or is_vite or is_cra or is_next):
+        return None
+
+    svc_name = "frontend"
+    kind = "react"
+    if is_next:
+        kind = "next"
+    elif is_vite:
+        kind = "react"
+    elif is_cra:
+        kind = "react"
+
+    svc = Service(name=svc_name, kind=kind)
+    svc.paths.append("package.json")
+
+    # 1. vite.config.{js,ts,mjs,cjs} → defineConfig({ server: { port: 5173 } })
+    for vname in ("vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs"):
+        vp = root / vname
+        if vp.exists():
+            text = read_text(vp)
+            m = re.search(r"server\s*:\s*\{[^}]*?port\s*:\s*(\d{2,5})", text, re.DOTALL)
+            if m:
+                svc.ports.append(Port(int(m.group(1)), "frontend",
+                                      f"{vname}:server.port", "high"))
+            else:
+                svc.notes.append(f"{vname} present but no explicit port; Vite defaults to 5173.")
+            svc.paths.append(vname)
+
+    # 2. .env / .env.local — PORT= or VITE_PORT=
+    for ename in (".env", ".env.local", ".env.development"):
+        ep = root / ename
+        if ep.exists():
+            text = read_text(ep)
+            for var in ("PORT", "VITE_PORT"):
+                m = re.search(rf"^\s*{var}\s*=\s*(\d{{2,5}})", text, re.MULTILINE)
+                if m:
+                    svc.ports.append(Port(int(m.group(1)), "frontend",
+                                          f"{ename}:{var}", "high"))
+
+    # 3. package.json scripts → "dev": "vite --port 5174"
+    for k, v in (pkg.get("scripts") or {}).items():
+        if not isinstance(v, str):
+            continue
+        m = re.search(r"--port[= ](\d{2,5})", v)
+        if m:
+            svc.ports.append(Port(int(m.group(1)), "frontend",
+                                  f"package.json:scripts.{k}", "medium"))
+
+    # No port → fall back to framework default
+    if not svc.ports:
+        default = 3000 if (is_cra or is_next) else 5173
+        svc.notes.append(f"No explicit dev port; defaulting to {default}.")
+        svc.ports.append(Port(default, "frontend", "framework default", "low"))
+
+    # Dedupe ports (same number from multiple sources)
+    seen = {}
+    for p in svc.ports:
+        if p.number not in seen or p.confidence == "high":
+            seen[p.number] = p
+    svc.ports = list(seen.values())
+
+    return svc
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — docker-compose (most authoritative)
+# ────────────────────────────────────────────────────────────────────────
+COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml",
+                 "compose.yml", "compose.yaml")
+
+def detect_compose(root: Path) -> list[Service]:
+    """Scan compose files directly under `root` (caller resolves anchors)."""
+    out: list[Service] = []
+    for name in COMPOSE_NAMES:
+        p = root / name
+        if not p.exists():
+            continue
+        try:
+            doc = yaml.safe_load(read_text(p)) or {}
+        except yaml.YAMLError:
+            continue
+        services = (doc.get("services") or {})
+        for sname, sdef in services.items():
+            if not isinstance(sdef, dict):
+                continue
+            svc = Service(name=sname, kind="compose")
+            svc.paths.append(str(p.relative_to(root)) if root in p.parents else p.name)
+            for entry in (sdef.get("ports") or []):
+                host_port = _parse_compose_port(entry)
+                if host_port is None:
+                    svc.notes.append(f"Could not parse port entry: {entry!r}")
+                    continue
+                kind = _classify_compose_port(sname, host_port)
+                svc.ports.append(Port(host_port, kind,
+                                      f"{p.name}:services.{sname}.ports", "high"))
+            if sdef.get("image"):
+                svc.notes.append(f"image: {sdef['image']}")
+            if not svc.ports and not (sdef.get("ports") or []):
+                svc.notes.append("No published ports — internal service, not tunnelled.")
+            out.append(svc)
+    return out
+
+def _parse_compose_port(entry) -> Optional[int]:
+    """Handle the three compose port forms, and tolerate env-var interpolation.
+        - "8080:80"                         → 8080
+        - "127.0.0.1:8080:80"               → 8080
+        - "8080"                            → 8080
+        - "${FRONTEND_PORT:-8080}:80"       → 8080 (default value extracted)
+        - "127.0.0.1:${FRONTEND_PORT}:80"   → None (no default; caller fills in from .env)
+        - long-form dict                    → published
+    """
+    def coerce(s: str) -> Optional[int]:
+        s = s.strip()
+        if s.isdigit():
+            return int(s)
+        # ${VAR:-default} or ${VAR-default}
+        m = re.match(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-(\d+)\}", s)
+        if m:
+            return int(m.group(1))
+        return None
+
+    def smart_split(s: str) -> list[str]:
+        """Split on ':' but treat anything inside ${...} as one atom."""
+        parts, buf, depth = [], [], 0
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch == "$" and i + 1 < len(s) and s[i + 1] == "{":
+                # Consume ${...}
+                end = s.find("}", i)
+                if end == -1:
+                    buf.append(s[i:])
+                    break
+                buf.append(s[i:end + 1])
+                i = end + 1
+                continue
+            if ch == ":" and depth == 0:
+                parts.append("".join(buf)); buf = []
+                i += 1
+                continue
+            buf.append(ch); i += 1
+        if buf:
+            parts.append("".join(buf))
+        return parts
+
+    if isinstance(entry, int):
+        return entry
+    if isinstance(entry, dict):
+        pub = entry.get("published")
+        if isinstance(pub, int):
+            return pub
+        if isinstance(pub, str):
+            return coerce(pub)
+        return None
+    if isinstance(entry, str):
+        parts = smart_split(entry)
+        if len(parts) == 1:
+            return coerce(parts[0])
+        if len(parts) == 2:
+            return coerce(parts[0])
+        if len(parts) == 3:
+            return coerce(parts[1])
+    return None
+
+def _classify_compose_port(svc_name: str, port: int) -> str:
+    n = svc_name.lower()
+    if any(k in n for k in ("front", "web", "ui", "nginx")):
+        return "frontend"
+    if any(k in n for k in ("api", "back", "service")):
+        return "backend"
+    if any(k in n for k in ("postgres", "mysql", "mongo", "redis", "db")):
+        return "db"
+    if port in (5432, 3306, 27017, 6379):
+        return "db"
+    return "unknown"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — Kubernetes manifests
+# ────────────────────────────────────────────────────────────────────────
+def detect_k8s(root: Path) -> list[Service]:
+    """Scan for Service + Ingress YAMLs. K8s is cluster-internal; the hostnames
+    typically come from Ingress objects. Ports come from Service.spec.ports."""
+    out: list[Service] = []
+    # Look in conventional places first
+    candidates: list[Path] = []
+    for sub in ("k8s", "kubernetes", "deploy", "manifests", "kustomize"):
+        d = root / sub
+        if d.is_dir():
+            candidates.extend(f for f in walk(d, max_depth=6)
+                              if f.suffix in (".yml", ".yaml"))
+    # Also any *.yaml in the root with apiVersion
+    if not candidates:
+        for f in walk(root, max_depth=4):
+            if f.suffix in (".yml", ".yaml") and f.name not in COMPOSE_NAMES:
+                text = read_text(f)
+                if text and "apiVersion" in text and ("kind:" in text):
+                    candidates.append(f)
+
+    by_svc: dict[str, Service] = {}
+    for f in candidates:
+        text = read_text(f)
+        if not text or "apiVersion" not in text:
+            continue
+        try:
+            docs = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            continue
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            kind = doc.get("kind")
+            md = (doc.get("metadata") or {})
+            name = md.get("name", "k8s-service")
+            if kind == "Service":
+                svc = by_svc.setdefault(name, Service(name=name, kind="k8s"))
+                svc.paths.append(str(f.relative_to(root)))
+                for port in ((doc.get("spec") or {}).get("ports") or []):
+                    p = port.get("nodePort") or port.get("port")
+                    if isinstance(p, int):
+                        kind_label = "frontend" if p in (80, 443) else "unknown"
+                        svc.ports.append(Port(p, kind_label,
+                                              f"{f.relative_to(root)}:Service.{name}", "medium"))
+            elif kind == "Ingress":
+                # Pull hostnames from rules; also track which backend service each routes to
+                svc = by_svc.setdefault(name, Service(name=name, kind="k8s"))
+                svc.paths.append(str(f.relative_to(root)))
+                for rule in ((doc.get("spec") or {}).get("rules") or []):
+                    host = rule.get("host")
+                    if not host:
+                        continue
+                    # Find the backend service name (newer ingress API)
+                    backend_name = None
+                    for path_entry in (((rule.get("http") or {}).get("paths")) or []):
+                        b = path_entry.get("backend") or {}
+                        b_svc = (b.get("service") or {}).get("name") \
+                                or b.get("serviceName")
+                        if b_svc:
+                            backend_name = b_svc
+                            break
+                    h = Hostname(host, None,
+                                 f"{f.relative_to(root)}:Ingress.{name}.host",
+                                 "high")
+                    # Stash the backend name in source so the inheritance pass can find it
+                    if backend_name:
+                        h.source += f"→{backend_name}"
+                    svc.hostnames.append(h)
+                svc.notes.append("K8s Ingress detected — these are usually fronted by an "
+                                  "ingress controller, not cloudflared directly.")
+            elif kind == "Deployment":
+                # Containers may expose containerPort, but those are intra-cluster
+                pass
+    out.extend(by_svc.values())
+    return out
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Detector — hostnames declared in .env files
+# ────────────────────────────────────────────────────────────────────────
+HOSTNAME_KEYS = ("APP_HOSTNAME", "API_HOSTNAME", "FRONTEND_URL", "VITE_API_BASE")
+
+def detect_env_hostnames(root: Path) -> list[Hostname]:
+    """Look in common env locations for hostname declarations. Same convention
+    that cf-bridge already understands."""
+    out = []
+    candidates = []
+    for sub in (root, root / "infra", root / "config", root / "env"):
+        for name in (".env", ".env.example", ".env.local", ".env.development"):
+            p = sub / name
+            if p.exists():
+                candidates.append(p)
+
+    def is_publishable(host: str) -> bool:
+        """Skip localhost / 127.0.0.1 / IP-literal targets — they're never tunnel routes."""
+        h = host.lower()
+        if h in ("localhost", "127.0.0.1", "::1"):
+            return False
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", h):
+            return False
+        if "." not in h:  # bare hostname with no TLD is suspicious
+            return False
+        return True
+
+    for p in candidates:
+        text = read_text(p)
+        if not text:
+            continue
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            k, v = k.strip(), v.strip().strip("'\"")
+            if not v:
+                continue
+            host = None
+            if k in ("APP_HOSTNAME", "API_HOSTNAME"):
+                host = v.lower()
+            elif k in ("FRONTEND_URL", "VITE_API_BASE"):
+                m = re.search(r"https?://([^/:]+)", v)
+                if m:
+                    host = m.group(1).lower()
+            if host and is_publishable(host):
+                out.append(Hostname(host, None, f"{p.name}:{k}", "high"))
+    return out
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Anchor file finder — locate sub-projects within a monorepo
+# ────────────────────────────────────────────────────────────────────────
+def find_anchors(root: Path, anchor_names: tuple[str, ...], max_depth: int = 4) -> list[Path]:
+    """Return every directory under root that contains any of `anchor_names`.
+    Walks depth-first, bounded — stops descending into a matched directory's
+    subtree so a nested monorepo doesn't pick up duplicates."""
+    matches: list[Path] = []
+    root = root.resolve()
+    def walk(d: Path, depth: int):
+        if depth > max_depth:
+            return
+        try:
+            entries = list(d.iterdir())
+        except (OSError, PermissionError):
+            return
+        anchored = False
+        for name in anchor_names:
+            if (d / name).exists():
+                matches.append(d)
+                anchored = True
+                break
+        if anchored and depth > 0:
+            # Found a sub-project — don't recurse further (avoid grandchild dupes)
+            return
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if entry.name in IGNORE_DIRS or entry.name.startswith("."):
+                continue
+            walk(entry, depth + 1)
+    walk(root, 0)
+    return matches
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Project scan — combine all detectors
+# ────────────────────────────────────────────────────────────────────────
+def scan_project(root: Path) -> Project:
+    root = root.resolve()
+    proj = Project(name=root.name, root=str(root))
+
+    # Spring: anchor on pom.xml or build.gradle*
+    for d in find_anchors(root, ("pom.xml", "build.gradle", "build.gradle.kts")):
+        svc = detect_spring(d)
+        if svc:
+            if d != root:
+                svc.name = d.name  # use subdir name instead of "backend"
+            proj.services.append(svc)
+
+    # Go: anchor on go.mod
+    for d in find_anchors(root, ("go.mod",)):
+        svc = detect_go(d)
+        if svc:
+            if d != root:
+                svc.name = d.name
+            proj.services.append(svc)
+
+    # React / Next / RN: anchor on package.json
+    for d in find_anchors(root, ("package.json",)):
+        svc = detect_react(d)
+        if svc:
+            if d != root:
+                svc.name = d.name
+            proj.services.append(svc)
+
+    # Compose: anchor on docker-compose.{yml,yaml} or compose.{yml,yaml}
+    compose_anchors = find_anchors(root, COMPOSE_NAMES, max_depth=4)
+    for d in compose_anchors:
+        for svc in detect_compose(d):
+            proj.services.append(svc)
+
+    # K8s: just look in conventional directories
+    for svc in detect_k8s(root):
+        proj.services.append(svc)
+
+    # Hostnames from env files (search root + common subdirs)
+    env_hosts = detect_env_hostnames(root)
+    if env_hosts:
+        proj.notes.append(f"Found {len(env_hosts)} hostname(s) in env files.")
+        for h in env_hosts:
+            tgt_svc = _best_match_for_hostname(h, proj.services)
+            if tgt_svc:
+                tgt_svc.hostnames.append(h)
+            else:
+                synth = next((s for s in proj.services if s.name == "config"), None)
+                if not synth:
+                    synth = Service(name="config", kind="env")
+                    proj.services.append(synth)
+                synth.hostnames.append(h)
+
+    if not proj.services:
+        proj.notes.append("No recognised services found in this tree.")
+
+    # ── Hostname inheritance: K8s Ingress hostnames → matching app services ──
+    # Each ingress hostname's source string may carry a "→backendName" suffix
+    # added by detect_k8s. Match that name to a Spring/Go/React service by name
+    # similarity and copy the hostname over.
+    _inherit_ingress_hostnames(proj)
+
+    # Dedupe hostnames per service (same host can come from multiple env files)
+    for s in proj.services:
+        seen = {}
+        for h in s.hostnames:
+            existing = seen.get(h.host)
+            if existing is None or _conf_rank(h.confidence) < _conf_rank(existing.confidence):
+                seen[h.host] = h
+        s.hostnames = list(seen.values())
+
+    return proj
+
+def _inherit_ingress_hostnames(proj: Project) -> None:
+    """If a K8s Ingress declares 'host → backendService', and a Spring/Go/React
+    service with a similar name exists, copy the hostname onto that service.
+    The Ingress itself keeps its own copy."""
+    app_kinds = ("spring", "go", "react", "next")
+    app_services = [s for s in proj.services if s.kind in app_kinds]
+    if not app_services:
+        return
+    for ks in [s for s in proj.services if s.kind == "k8s"]:
+        for h in list(ks.hostnames):
+            if "→" not in h.source:
+                continue
+            backend_name = h.source.rsplit("→", 1)[1].strip()
+            # Loose name match: exact, then substring, then word overlap
+            target = _match_service_by_name(backend_name, app_services)
+            if target is not None:
+                # Copy with cleaned source (drop the "→backend" annotation)
+                clean_source = h.source.split("→", 1)[0]
+                new_h = Hostname(h.host, None, clean_source, h.confidence)
+                target.hostnames.append(new_h)
+
+def _match_service_by_name(target_name: str, services: list[Service]) -> Optional[Service]:
+    t = target_name.lower()
+    for s in services:
+        if s.name.lower() == t:
+            return s
+    for s in services:
+        if t in s.name.lower() or s.name.lower() in t:
+            return s
+    # Last resort: keyword-based — "my-frontend" → kind=react, "my-backend" → kind=spring/go
+    if "front" in t or "web" in t or "ui" in t:
+        for s in services:
+            if s.kind in ("react", "next"):
+                return s
+    if "back" in t or "api" in t or "service" in t:
+        for s in services:
+            if s.kind in ("spring", "go"):
+                return s
+    return None
+
+def _conf_rank(c: str) -> int:
+    return {"high": 0, "medium": 1, "low": 2}.get(c, 3)
+
+def _best_match_for_hostname(host: Hostname, services: list[Service]) -> Optional[Service]:
+    """Heuristic: API_HOSTNAME → service whose kind is spring/go.
+                  APP_HOSTNAME → service whose kind is react/next."""
+    src_lower = host.source.lower()
+    if "api_hostname" in src_lower or "vite_api_base" in src_lower:
+        for s in services:
+            if s.kind in ("spring", "go"):
+                return s
+    if "app_hostname" in src_lower or "frontend_url" in src_lower:
+        for s in services:
+            if s.kind in ("react", "next"):
+                return s
+    return services[0] if services else None
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Rendering — human-readable report
+# ────────────────────────────────────────────────────────────────────────
+def render_report(proj: Project) -> None:
+    info(f"\nProject: {proj.name}")
+    hint(f"root: {proj.root}")
+    if not proj.services:
+        warn("No services detected.")
+        for n in proj.notes: hint(n)
+        return
+    for svc in proj.services:
+        print()
+        print(f"  {BOLD}{svc.kind:<14}{RESET} {svc.name}")
+        if svc.ports:
+            for p in svc.ports:
+                color = GREEN if p.confidence == "high" else (YELLOW if p.confidence == "medium" else DIM)
+                print(f"    {color}port{RESET} {p.number:<6} {DIM}({p.kind}, {p.confidence}, {p.source}){RESET}")
+        else:
+            hint("no ports detected")
+        for h in svc.hostnames:
+            color = GREEN if h.confidence == "high" else YELLOW
+            print(f"    {color}host{RESET} {h.host:<35} {DIM}({h.source}){RESET}")
+        for n in svc.notes:
+            hint(n)
+    if proj.notes:
+        print()
+        for n in proj.notes:
+            hint(n)
+    print()
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Emitters — YAML spec, sh, env
+# ────────────────────────────────────────────────────────────────────────
+def emit_yaml(proj: Project) -> str:
+    """Produce a `cft.yaml` spec — reviewable, human-friendly."""
+    out = {
+        "name": proj.name,
+        "root": proj.root,
+        "services": [
+            {
+                "name": s.name,
+                "kind": s.kind,
+                "ports": [
+                    {"number": p.number, "kind": p.kind,
+                     "source": p.source, "confidence": p.confidence}
+                    for p in s.ports
+                ],
+                "hostnames": [
+                    {"host": h.host, "target_port": h.target_port,
+                     "source": h.source, "confidence": h.confidence}
+                    for h in s.hostnames
+                ],
+                **({"notes": s.notes} if s.notes else {}),
+            }
+            for s in proj.services
+        ],
+    }
+    if proj.notes:
+        out["notes"] = proj.notes
+    # Stable, readable YAML
+    return yaml.safe_dump(out, sort_keys=False, default_flow_style=False, width=100)
+
+def emit_sh(proj: Project) -> str:
+    """Produce a shell script of cft add commands."""
+    lines = [
+        "#!/usr/bin/env bash",
+        "# Generated by cfd. Review before running.",
+        f"# Project: {proj.name}",
+        "set -euo pipefail",
+        "",
+    ]
+    for s in proj.services:
+        routes_made = []
+        for h in s.hostnames:
+            # If hostname has a target_port use that; else pick the highest-confidence
+            # port for this service that matches the hostname's source kind.
+            tgt = h.target_port
+            if tgt is None and s.ports:
+                tgt = _pick_target_port(h, s.ports)
+            if tgt is None:
+                continue
+            routes_made.append((h.host, tgt))
+        if not routes_made:
+            if s.ports and s.hostnames == []:
+                lines.append(f"# {s.name} ({s.kind}): ports {[p.number for p in s.ports]} found "
+                             f"but no hostname declared — set APP_HOSTNAME / API_HOSTNAME first.")
+            continue
+        label = f"{proj.name}-{s.name}" if len(proj.services) > 1 else proj.name
+        cmd = [f"cft add {label}"]
+        for host, port in routes_made:
+            cmd.append(f"  --route {host}=http://localhost:{port}")
+        lines.append(" \\\n".join(cmd))
+        lines.append("")
+    return "\n".join(lines)
+
+def _pick_target_port(host: Hostname, ports: list[Port]) -> Optional[int]:
+    """If the hostname came from an *_API_* env var, prefer a backend port."""
+    src = host.source.lower()
+    if "api" in src:
+        for p in ports:
+            if p.kind == "backend":
+                return p.number
+    if "app" in src or "front" in src:
+        for p in ports:
+            if p.kind == "frontend":
+                return p.number
+    # Otherwise highest confidence wins; ties broken by lowest port
+    sorted_ports = sorted(
+        ports,
+        key=lambda p: ({"high": 0, "medium": 1, "low": 2}[p.confidence], p.number),
+    )
+    return sorted_ports[0].number if sorted_ports else None
+
+def emit_env(proj: Project) -> str:
+    """Produce an infra/.env file compatible with the cf-bridge convention."""
+    lines = [
+        f"# Generated by cfd from {proj.root}",
+        f"# Review and edit before use. Set the hostnames yourself if cfd didn't find any.",
+        "",
+    ]
+    fe = next((s for s in proj.services if s.kind in ("react", "next")
+               and any(p.kind == "frontend" for p in s.ports)), None)
+    be = next((s for s in proj.services if s.kind in ("spring", "go")), None)
+    db_ports: list[int] = []
+    for s in proj.services:
+        for p in s.ports:
+            if p.kind == "db" and p.number not in db_ports:
+                db_ports.append(p.number)
+
+    if fe:
+        port = next((p.number for p in fe.ports if p.kind == "frontend"), fe.ports[0].number)
+        lines.append(f"FRONTEND_PORT={port}")
+    if be:
+        port = next((p.number for p in be.ports if p.kind == "backend"), be.ports[0].number)
+        lines.append(f"BACKEND_PORT={port}")
+    for p in db_ports:
+        lines.append(f"POSTGRES_PORT={p}")
+
+    # Hostnames: take from the matching service object directly (post-inheritance).
+    fe_host = fe.hostnames[0].host if (fe and fe.hostnames) else None
+    be_host = be.hostnames[0].host if (be and be.hostnames) else None
+
+    if fe_host:
+        lines.append(f"APP_HOSTNAME={fe_host}")
+    else:
+        lines.append("# APP_HOSTNAME=app.example.com   # set me")
+    if be_host:
+        lines.append(f"API_HOSTNAME={be_host}")
+    else:
+        lines.append("# API_HOSTNAME=api.example.com   # set me")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Subcommands
+# ────────────────────────────────────────────────────────────────────────
+def cmd_scan(args):
+    root = Path(args.path).expanduser().resolve()
+    if not root.is_dir():
+        die(f"Not a directory: {root}")
+    proj = scan_project(root)
+    if args.json:
+        print(json.dumps(
+            {"name": proj.name, "root": proj.root,
+             "services": [_service_to_dict(s) for s in proj.services],
+             "notes": proj.notes},
+            indent=2,
+        ))
+    else:
+        render_report(proj)
+
+def cmd_scan_many(args):
+    root = Path(args.root).expanduser().resolve()
+    if not root.is_dir():
+        die(f"Not a directory: {root}")
+    projects = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        projects.append(scan_project(child))
+    if args.json:
+        print(json.dumps(
+            [{"name": p.name, "root": p.root,
+              "services": [_service_to_dict(s) for s in p.services],
+              "notes": p.notes} for p in projects],
+            indent=2,
+        ))
+    else:
+        info(f"Scanning {len(projects)} subdirectory(ies) of {root}")
+        for p in projects:
+            render_report(p)
+
+def _service_to_dict(s: Service) -> dict:
+    return {
+        "name": s.name, "kind": s.kind,
+        "ports": [asdict(p) for p in s.ports],
+        "hostnames": [asdict(h) for h in s.hostnames],
+        "notes": s.notes,
+        "paths": s.paths,
+    }
+
+def cmd_emit(args):
+    root = Path(args.path).expanduser().resolve()
+    if not root.is_dir():
+        die(f"Not a directory: {root}")
+    proj = scan_project(root)
+    if args.format == "yaml":
+        out = emit_yaml(proj)
+    elif args.format == "sh":
+        out = emit_sh(proj)
+    elif args.format == "env":
+        out = emit_env(proj)
+    else:
+        die(f"Unknown format: {args.format}")
+
+    if args.output:
+        Path(args.output).expanduser().write_text(out)
+        ok(f"Wrote {args.output}")
+    else:
+        sys.stdout.write(out)
+        if not out.endswith("\n"):
+            sys.stdout.write("\n")
+
+def cmd_doctor(args):
+    info("cf-discover doctor")
+    ok(f"Python {sys.version.split()[0]}")
+    try:
+        import yaml as _y  # noqa
+        ok(f"PyYAML available")
+    except ImportError:
+        bad("PyYAML missing — run install.sh")
+        sys.exit(1)
+    print()
+    info("Detectors registered:")
+    for kind, fn in [("spring", detect_spring), ("go", detect_go),
+                     ("react/next/native", detect_react),
+                     ("docker-compose", detect_compose),
+                     ("kubernetes", detect_k8s),
+                     ("env hostnames", detect_env_hostnames)]:
+        hint(f"· {kind}")
+
+
+# ────────────────────────────────────────────────────────────────────────
+# CLI plumbing
+# ────────────────────────────────────────────────────────────────────────
+def make_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cfd",
+        description="cf-discover — infer cft routes from source-code trees.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("scan", help="Inspect a single source-code tree")
+    s.add_argument("path", help="Path to project root")
+    s.add_argument("--json", action="store_true", help="Machine-readable output")
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser("scan-many", help="Inspect every subdirectory of ROOT")
+    s.add_argument("root", help="Parent directory of multiple projects")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_scan_many)
+
+    s = sub.add_parser("emit", help="Write a config file from a single scan")
+    s.add_argument("path", help="Path to project root")
+    s.add_argument("--format", choices=("yaml", "sh", "env"), required=True,
+                   help="Output format")
+    s.add_argument("-o", "--output", help="Output file (default: stdout)")
+    s.set_defaults(func=cmd_emit)
+
+    s = sub.add_parser("doctor", help="Show what detectors are registered")
+    s.set_defaults(func=cmd_doctor)
+
+    return p
+
+def main():
+    args = make_parser().parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
+
+if __name__ == "__main__":
+    main()

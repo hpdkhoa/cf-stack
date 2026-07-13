@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""
+cfb — Cloudflare Bridge
+
+A standalone, multi-product orchestrator on top of `cft` (the single-tunnel
+ingress/DNS reconciler). cft manages one cloudflared instance; cfb manages
+the *set* of products that share it.
+
+What it does that cft alone does not:
+
+  1. Scans a `products/` folder. For each subfolder it reads `infra/.env`,
+     extracts ports (FRONTEND_PORT, BACKEND_PORT, POSTGRES_PORT, custom *_PORT
+     declarations) and the hostnames the product will publish (APP_HOSTNAME,
+     API_HOSTNAME, or hostnames parsed out of FRONTEND_URL / VITE_API_BASE).
+
+  2. Cross-checks each candidate against:
+       - other products in the same folder (port collisions, hostname collisions)
+       - the host kernel (port already bound by some other process)
+       - the current ~/.cloudflared/config.yml (hostname already registered)
+       - Cloudflare DNS (CNAME exists, possibly pointing elsewhere)
+
+  3. Prints a single report with a row per port and per hostname and a clear
+     verdict: OK / CONFLICT / DUPLICATE-OF-OURS / EXTERNAL-DNS-COLLISION.
+     Nothing is written until you re-run with `--apply`.
+
+  4. With `--apply`, it invokes `cft add` for the products it cleared. Any
+     product with conflicts is skipped (or reported and skipped, with hints).
+
+Commands:
+  cfb scan [--products DIR] [--check-remote]    one-shot report (read-only)
+  cfb plan [--products DIR]                     scan + diff against config.yml + DNS
+  cfb apply [--products DIR] [-y] [--only NAME] register the cleared products
+  cfb status                                    summary: which products are live?
+  cfb remove NAME [-y]                          unregister a product (passes through to cft)
+  cfb doctor                                    sanity checks (cft installed? token works?)
+
+`cft` must be installed and initialised first (cft init).
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlparse
+
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write(
+        "PyYAML not installed. Install with one of:\n"
+        "  sudo apt install python3-yaml\n"
+        "  pip3 install pyyaml\n"
+    )
+    sys.exit(1)
+
+CF_API = "https://api.cloudflare.com/client/v4"
+CF_DIR = Path.home() / ".cloudflared"
+CFT_CONFIG = CF_DIR / "config.yml"
+CFT_ENV = CF_DIR / ".env"
+
+# ────────────────────────────────────────────────────────────────────────
+# Pretty printing
+# ────────────────────────────────────────────────────────────────────────
+def _c(code): return f"\033[{code}m" if sys.stdout.isatty() else ""
+RESET, BOLD, DIM = _c(0), _c(1), _c(2)
+RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN = _c(31), _c(32), _c(33), _c(34), _c(35), _c(36)
+
+def info(msg): print(f"{BOLD}{msg}{RESET}")
+def ok(msg):   print(f"{GREEN}✓{RESET} {msg}")
+def warn(msg): print(f"{YELLOW}!{RESET} {msg}")
+def bad(msg):  print(f"{RED}✗{RESET} {msg}")
+def hint(msg): print(f"  {DIM}{msg}{RESET}")
+def die(msg, code=1):
+    print(f"{RED}✗{RESET} {msg}", file=sys.stderr); sys.exit(code)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Data model
+# ────────────────────────────────────────────────────────────────────────
+@dataclass
+class HostBinding:
+    """A (hostname, target_url) pair to be tunnelled."""
+    hostname: str                # e.g. "app.example.com"
+    target:   str                # e.g. "http://localhost:8080"
+    source:   str                # which env var produced this (for the report)
+
+@dataclass
+class PortBinding:
+    """A port the product binds on the host."""
+    name: str                    # FRONTEND_PORT, BACKEND_PORT, ...
+    port: int
+
+@dataclass
+class Product:
+    name: str
+    dir: Path
+    env: dict = field(default_factory=dict)
+    ports: list[PortBinding] = field(default_factory=list)
+    routes: list[HostBinding] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    # Findings filled in during cross-check passes
+    port_conflicts: list[str] = field(default_factory=list)
+    host_conflicts: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def clean(self) -> bool:
+        return not (self.errors or self.port_conflicts or self.host_conflicts)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Discover products
+# ────────────────────────────────────────────────────────────────────────
+PORT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*_PORT$")
+ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
+
+def _parse_env_file(path: Path) -> dict:
+    """Parse a KEY=VALUE env file. Strips matching outer quotes; ignores comments."""
+    out = {}
+    if not path.exists():
+        return out
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()  # strip trailing comments
+        if not line:
+            continue
+        m = ENV_LINE_RE.match(line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+def _hostname_from_url(url: str) -> Optional[str]:
+    """Pull the hostname out of something like https://api.example.com/api → api.example.com."""
+    if not url:
+        return None
+    try:
+        if "://" not in url:
+            url = "https://" + url
+        return urlparse(url).hostname
+    except Exception:
+        return None
+
+def discover_products(products_dir: Path) -> list[Product]:
+    """Each subdir of products_dir is treated as one product, if it has infra/.env."""
+    out: list[Product] = []
+    if not products_dir.exists():
+        die(f"Products directory not found: {products_dir}")
+    for child in sorted(products_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        env_path = child / "infra" / ".env"
+        if not env_path.exists():
+            # Also accept a top-level .env (some products may not nest under infra/)
+            alt = child / ".env"
+            if alt.exists():
+                env_path = alt
+            else:
+                continue
+        p = Product(name=child.name, dir=child, env=_parse_env_file(env_path))
+        _extract_ports(p)
+        _extract_routes(p)
+        out.append(p)
+    return out
+
+def _extract_ports(p: Product) -> None:
+    for k, v in p.env.items():
+        if not PORT_KEY_RE.match(k):
+            continue
+        try:
+            port = int(v)
+        except ValueError:
+            p.errors.append(f"{k} not numeric: {v!r}")
+            continue
+        if not (1 <= port <= 65535):
+            p.errors.append(f"{k} out of range: {port}")
+            continue
+        p.ports.append(PortBinding(name=k, port=port))
+
+def _extract_routes(p: Product) -> None:
+    """Build (hostname, target_url) pairs.
+
+    Priority order:
+      1. Explicit APP_HOSTNAME + FRONTEND_PORT, API_HOSTNAME + BACKEND_PORT.
+      2. Parsed hostname from FRONTEND_URL + FRONTEND_PORT; VITE_API_BASE + BACKEND_PORT.
+      3. Anything matching <NAME>_HOSTNAME=host plus <NAME>_PORT.
+    """
+    env = p.env
+    ports = {pb.name: pb.port for pb in p.ports}
+
+    def add(host, target_port, source, scheme="http"):
+        if not host or not target_port:
+            return
+        p.routes.append(HostBinding(
+            hostname=host.lower(),
+            target=f"{scheme}://localhost:{target_port}",
+            source=source,
+        ))
+
+    # 1. Explicit hostname env vars
+    if env.get("APP_HOSTNAME"):
+        add(env["APP_HOSTNAME"], ports.get("FRONTEND_PORT"), "APP_HOSTNAME")
+    if env.get("API_HOSTNAME"):
+        add(env["API_HOSTNAME"], ports.get("BACKEND_PORT"), "API_HOSTNAME")
+
+    # 2. URL-shaped envs
+    if env.get("FRONTEND_URL") and not env.get("APP_HOSTNAME"):
+        h = _hostname_from_url(env["FRONTEND_URL"])
+        add(h, ports.get("FRONTEND_PORT"), "FRONTEND_URL")
+    if env.get("VITE_API_BASE") and not env.get("API_HOSTNAME"):
+        h = _hostname_from_url(env["VITE_API_BASE"])
+        add(h, ports.get("BACKEND_PORT"), "VITE_API_BASE")
+
+    # 3. Pattern <X>_HOSTNAME + <X>_PORT (excluding the ones already handled)
+    handled = {"APP", "API"}
+    for k, v in env.items():
+        if not k.endswith("_HOSTNAME"):
+            continue
+        prefix = k[: -len("_HOSTNAME")]
+        if prefix in handled or not v:
+            continue
+        port_key = f"{prefix}_PORT"
+        if port_key in ports:
+            add(v, ports[port_key], k)
+
+    # Dedupe (same hostname declared twice in one product)
+    seen = {}
+    for r in p.routes:
+        if r.hostname in seen:
+            if seen[r.hostname].target != r.target:
+                p.warnings.append(
+                    f"hostname {r.hostname} declared twice with different targets "
+                    f"({seen[r.hostname].target} vs {r.target}); using first"
+                )
+        else:
+            seen[r.hostname] = r
+    p.routes = list(seen.values())
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Cross-product checks
+# ────────────────────────────────────────────────────────────────────────
+def check_local_collisions(products: list[Product]) -> None:
+    """Two products claiming the same port or the same hostname."""
+    port_owners: dict[int, list[tuple[str, str]]] = {}
+    host_owners: dict[str, list[str]] = {}
+
+    for p in products:
+        for pb in p.ports:
+            port_owners.setdefault(pb.port, []).append((p.name, pb.name))
+        for r in p.routes:
+            host_owners.setdefault(r.hostname, []).append(p.name)
+
+    for port, owners in port_owners.items():
+        if len(owners) > 1:
+            for product_name, var_name in owners:
+                others = [f"{o[0]}:{o[1]}" for o in owners if o[0] != product_name]
+                if not others:
+                    continue
+                for p in products:
+                    if p.name == product_name:
+                        p.port_conflicts.append(
+                            f"port {port} ({var_name}) also claimed by: {', '.join(others)}"
+                        )
+
+    for host, owners in host_owners.items():
+        unique = list(dict.fromkeys(owners))   # preserve order, dedupe
+        if len(unique) > 1:
+            for product_name in unique:
+                others = [n for n in unique if n != product_name]
+                for p in products:
+                    if p.name == product_name:
+                        p.host_conflicts.append(
+                            f"hostname {host} also claimed by: {', '.join(others)}"
+                        )
+
+def check_ports_bound(products: list[Product]) -> dict[int, bool]:
+    """Probe each declared port to see if SOMETHING is already listening on it.
+    Only flags as a conflict if the listener is not the product itself — we can't
+    know that here, so we just return the raw map and let the report present it
+    as a warning, not a fatal."""
+    out: dict[int, bool] = {}
+    for p in products:
+        for pb in p.ports:
+            if pb.port not in out:
+                out[pb.port] = _is_port_bound(pb.port)
+    return out
+
+def _is_port_bound(port: int) -> bool:
+    """True if we cannot bind 127.0.0.1:port — i.e. something else is using it."""
+    for family, addr in ((socket.AF_INET, ("127.0.0.1", port)),
+                         (socket.AF_INET6, ("::1", port, 0, 0))):
+        try:
+            s = socket.socket(family, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(addr)
+            except OSError:
+                return True
+            finally:
+                s.close()
+        except OSError:
+            pass
+    return False
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Cloudflared config.yml introspection
+# ────────────────────────────────────────────────────────────────────────
+def load_cft_config() -> dict:
+    if not CFT_CONFIG.exists():
+        return {}
+    try:
+        return yaml.safe_load(CFT_CONFIG.read_text()) or {}
+    except yaml.YAMLError as e:
+        die(f"Cannot parse {CFT_CONFIG}: {e}")
+
+def cft_block_map(text: str) -> dict[str, list[str]]:
+    """Return {block_name: [hostname, ...]} by scanning marker comments."""
+    blocks = {}
+    pattern = re.compile(r"#\s+>>>\s+(\S+)\s+>>>(.*?)#\s+<<<\s+\1\s+<<<", re.DOTALL)
+    for m in pattern.finditer(text):
+        name = m.group(1)
+        body = m.group(2)
+        hosts = re.findall(r"hostname:\s*(\S+)", body)
+        blocks[name] = hosts
+    return blocks
+
+def check_against_cft(products: list[Product]) -> dict:
+    """Compare each route against ~/.cloudflared/config.yml.
+
+    Returns a summary: {hostname: status}, where status is one of:
+       'free'                — not in config
+       'ours-same-product'   — already registered under this product's block (idempotent re-add)
+       'ours-other-product'  — registered under a DIFFERENT block (real conflict)
+       'orphan'              — present outside any marker block
+    """
+    statuses = {}
+    if not CFT_CONFIG.exists():
+        return statuses
+    text = CFT_CONFIG.read_text()
+    blocks = cft_block_map(text)
+    # Flatten config to {hostname: block_name or None}
+    config_hosts: dict[str, Optional[str]] = {}
+    for name, hosts in blocks.items():
+        for h in hosts:
+            config_hosts[h.lower()] = name
+    cfg = yaml.safe_load(text) or {}
+    for rule in (cfg.get("ingress") or []):
+        h = (rule.get("hostname") or "").lower()
+        if h and h not in config_hosts:
+            config_hosts[h] = None  # orphan
+
+    for p in products:
+        for r in p.routes:
+            in_block = config_hosts.get(r.hostname, "free")
+            if in_block == "free":
+                statuses[r.hostname] = "free"
+            elif in_block is None:
+                statuses[r.hostname] = "orphan"
+                p.host_conflicts.append(
+                    f"hostname {r.hostname} already in config.yml as an orphan "
+                    f"(not in a cft marker block) — review and remove it manually"
+                )
+            elif in_block == p.name:
+                statuses[r.hostname] = "ours-same-product"
+            else:
+                statuses[r.hostname] = "ours-other-product"
+                p.host_conflicts.append(
+                    f"hostname {r.hostname} already registered under product '{in_block}' "
+                    f"in {CFT_CONFIG.name}"
+                )
+    return statuses
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Cloudflare API
+# ────────────────────────────────────────────────────────────────────────
+def _load_cf_token() -> Optional[str]:
+    if CFT_ENV.exists():
+        for line in CFT_ENV.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            if k.strip() == "CLOUDFLARE_API_TOKEN":
+                return v.strip().strip("'\"")
+    return os.environ.get("CLOUDFLARE_API_TOKEN")
+
+def _verify_token(token: str) -> dict:
+    """Verify a Cloudflare API token.
+
+    Cloudflare has two flavours of API tokens:
+      - User API Tokens — created at /profile/api-tokens, verified at /user/tokens/verify
+      - Account-Owned API Tokens — created at /<account>/api-tokens (newer feature),
+        verified at /accounts/{account_id}/tokens/verify
+
+    `/user/tokens/verify` returns "Invalid API Token" for account-owned tokens
+    even when they're perfectly valid. So we try user first; on failure, we
+    list accounts the token can see, then verify against each until one accepts.
+    Returns the verify result dict on success; raises on failure.
+    """
+    # Try user-scoped verify
+    try:
+        return _cf("GET", "/user/tokens/verify", token)
+    except RuntimeError as e_user:
+        user_err = str(e_user)
+
+    # User verify failed. If this is an account-owned token, we can find the
+    # owning account(s) by listing accounts the token has access to.
+    try:
+        accounts = _cf("GET", "/accounts", token) or []
+    except RuntimeError:
+        # Both paths failed — re-raise the original user-endpoint error
+        raise RuntimeError(user_err)
+
+    for account in accounts:
+        aid = account.get("id")
+        if not aid:
+            continue
+        try:
+            return _cf("GET", f"/accounts/{aid}/tokens/verify", token)
+        except RuntimeError:
+            continue
+
+    # No account verified the token either
+    raise RuntimeError(user_err)
+
+
+def _cf(method: str, path: str, token: str, body=None):
+    url = f"{CF_API}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            payload = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try: payload = json.loads(e.read())
+        except Exception: raise RuntimeError(f"HTTP {e.code} {url}")
+        msgs = "; ".join(err.get("message", "") for err in payload.get("errors", []))
+        raise RuntimeError(f"Cloudflare API ({method} {path}): {msgs}")
+    if not payload.get("success", False):
+        msgs = "; ".join(err.get("message", "") for err in payload.get("errors", []))
+        raise RuntimeError(f"Cloudflare API ({method} {path}): {msgs}")
+    return payload.get("result")
+
+def _resolve_zone(host: str, token: str, cache: dict) -> Optional[dict]:
+    """Walk host's parents until one matches a Cloudflare zone. Returns None if no zone."""
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        candidate = ".".join(parts[i:])
+        if candidate in cache:
+            return cache[candidate]
+        try:
+            zones = _cf("GET", f"/zones?name={candidate}", token)
+        except RuntimeError:
+            return None
+        if zones:
+            cache[candidate] = zones[0]
+            return zones[0]
+    return None
+
+def _list_records(zone_id: str, token: str) -> list:
+    out, page = [], 1
+    while True:
+        r = _cf("GET", f"/zones/{zone_id}/dns_records?per_page=100&page={page}", token)
+        if not r:
+            break
+        out.extend(r)
+        if len(r) < 100:
+            break
+        page += 1
+    return out
+
+def check_remote_dns(products: list[Product]) -> dict:
+    """Look up each hostname in Cloudflare. Returns {hostname: {status, record}}.
+
+    status:
+      'missing'         — no record exists; we can create one cleanly
+      'ours'            — CNAME to our tunnel UUID (cfargotunnel.com) — fine
+      'collision'       — exists but points to something else (NOT our tunnel)
+      'zone-missing'    — parent domain is not in this Cloudflare account
+      'error'           — API failed
+    """
+    out = {}
+    token = _load_cf_token()
+    if not token:
+        for p in products:
+            for r in p.routes:
+                out[r.hostname] = {"status": "skipped", "reason": "no CLOUDFLARE_API_TOKEN"}
+        return out
+
+    cfg = load_cft_config()
+    tunnel_uuid = cfg.get("tunnel")
+    cname_target = f"{tunnel_uuid}.cfargotunnel.com" if tunnel_uuid else None
+
+    zone_cache, records_cache = {}, {}
+    seen_hosts = set()
+    for p in products:
+        for r in p.routes:
+            if r.hostname in seen_hosts:
+                continue
+            seen_hosts.add(r.hostname)
+            try:
+                zone = _resolve_zone(r.hostname, token, zone_cache)
+            except Exception as e:
+                out[r.hostname] = {"status": "error", "reason": str(e)}
+                continue
+            if zone is None:
+                out[r.hostname] = {"status": "zone-missing",
+                                   "reason": "parent domain not in this Cloudflare account"}
+                p.host_conflicts.append(
+                    f"hostname {r.hostname}: parent zone not found in Cloudflare account"
+                )
+                continue
+            zid = zone["id"]
+            if zid not in records_cache:
+                try:
+                    records_cache[zid] = _list_records(zid, token)
+                except Exception as e:
+                    out[r.hostname] = {"status": "error", "reason": str(e)}
+                    continue
+            existing = [rec for rec in records_cache[zid] if rec["name"].lower() == r.hostname]
+            if not existing:
+                out[r.hostname] = {"status": "missing"}
+            else:
+                # We treat a record as "ours" if it's a CNAME to our tunnel target.
+                matched = None
+                for rec in existing:
+                    if rec["type"] == "CNAME" and cname_target and rec["content"] == cname_target:
+                        matched = rec
+                        break
+                if matched:
+                    out[r.hostname] = {"status": "ours", "record": matched}
+                else:
+                    rec = existing[0]
+                    out[r.hostname] = {
+                        "status": "collision",
+                        "record": rec,
+                        "reason": f"{rec['type']} record points to {rec['content']!r}",
+                    }
+                    p.host_conflicts.append(
+                        f"hostname {r.hostname}: DNS already points to {rec['content']!r} "
+                        f"({rec['type']}) — review before publishing"
+                    )
+    return out
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Reporting
+# ────────────────────────────────────────────────────────────────────────
+def render_report(products: list[Product],
+                  port_bound: dict[int, bool],
+                  remote_dns: dict | None) -> None:
+    info(f"\nProducts directory scan — {len(products)} product(s) discovered\n")
+
+    # Ports table
+    info("Ports")
+    if not any(p.ports for p in products):
+        hint("(no ports declared)")
+    else:
+        print(f"  {DIM}{'PRODUCT':<20} {'VAR':<18} {'PORT':<7} {'STATUS'}{RESET}")
+        all_port_pairs = [(p.name, pb.name, pb.port) for p in products for pb in p.ports]
+        all_port_pairs.sort(key=lambda x: (x[2], x[0]))
+        for prod_name, var, port in all_port_pairs:
+            other_prods = sorted({p.name for p in products
+                                  if p.name != prod_name
+                                  and any(pb.port == port for pb in p.ports)})
+            bound = port_bound.get(port, False)
+            if other_prods:
+                status = f"{RED}CONFLICT — also claimed by: {', '.join(other_prods)}{RESET}"
+            elif bound:
+                status = f"{YELLOW}bound on host (may be this product running, or something else){RESET}"
+            else:
+                status = f"{GREEN}free{RESET}"
+            print(f"  {prod_name:<20} {var:<18} {port:<7} {status}")
+    print()
+
+    # Hostnames table
+    info("Hostnames (cloudflared routes)")
+    if not any(p.routes for p in products):
+        hint("(no hostnames declared)")
+    else:
+        print(f"  {DIM}{'PRODUCT':<20} {'HOSTNAME':<40} {'→ TARGET':<28} {'STATUS'}{RESET}")
+        rows = [(p.name, r.hostname, r.target) for p in products for r in p.routes]
+        rows.sort()
+        for prod_name, host, tgt in rows:
+            p = next(pp for pp in products if pp.name == prod_name)
+            host_collisions = [c for c in p.host_conflicts if host in c]
+            if host_collisions:
+                status = f"{RED}CONFLICT{RESET}  {DIM}({host_collisions[0]}){RESET}"
+            elif remote_dns and host in remote_dns:
+                rs = remote_dns[host]["status"]
+                if rs == "ours":
+                    status = f"{GREEN}live (CNAME to our tunnel){RESET}"
+                elif rs == "missing":
+                    status = f"{GREEN}new — will be created{RESET}"
+                elif rs == "collision":
+                    status = f"{RED}DNS-COLLISION{RESET} {DIM}{remote_dns[host].get('reason','')}{RESET}"
+                elif rs == "zone-missing":
+                    status = f"{RED}zone not in CF account{RESET}"
+                elif rs == "skipped":
+                    status = f"{DIM}remote-check skipped{RESET}"
+                else:
+                    status = f"{YELLOW}{rs}{RESET}"
+            else:
+                status = f"{DIM}(local check only){RESET}"
+            print(f"  {prod_name:<20} {host:<40} {tgt:<28} {status}")
+    print()
+
+    # Per-product summary
+    info("Per-product summary")
+    for p in products:
+        if p.clean and not p.warnings:
+            ok(f"{p.name} — ready to publish")
+        else:
+            if p.clean:
+                warn(f"{p.name} — ready, with warnings")
+            else:
+                bad(f"{p.name} — NOT ready")
+            for e in p.errors:            hint(f"error:    {e}")
+            for c in p.port_conflicts:    hint(f"port:     {c}")
+            for c in p.host_conflicts:    hint(f"host:     {c}")
+            for w in p.warnings:          hint(f"warning:  {w}")
+    print()
+
+def render_report_json(products: list[Product],
+                       port_bound: dict[int, bool],
+                       remote_dns: dict | None) -> None:
+    payload = {
+        "products": [
+            {
+                "name": p.name,
+                "dir": str(p.dir),
+                "ports": [{"name": pb.name, "port": pb.port,
+                           "bound_on_host": port_bound.get(pb.port, False)}
+                          for pb in p.ports],
+                "routes": [{"hostname": r.hostname, "target": r.target,
+                            "source": r.source,
+                            "remote_status": (remote_dns or {}).get(r.hostname, {}).get("status")}
+                           for r in p.routes],
+                "errors": p.errors,
+                "port_conflicts": p.port_conflicts,
+                "host_conflicts": p.host_conflicts,
+                "warnings": p.warnings,
+                "clean": p.clean,
+            }
+            for p in products
+        ]
+    }
+    print(json.dumps(payload, indent=2))
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Apply (calls cft add)
+# ────────────────────────────────────────────────────────────────────────
+def _cft_path() -> str:
+    cft = shutil.which("cft")
+    if not cft:
+        die("`cft` not on PATH. Install cf-tunnel first (cd cf-tunnel && sudo ./install.sh).")
+    return cft
+
+def apply_products(products: list[Product], assume_yes: bool, only: Optional[str]) -> None:
+    cft = _cft_path()
+    targets = [p for p in products if (only is None or p.name == only)]
+    cleared = [p for p in targets if p.clean]
+    blocked = [p for p in targets if not p.clean]
+
+    if blocked:
+        warn(f"{len(blocked)} product(s) skipped due to conflicts:")
+        for p in blocked:
+            print(f"  · {p.name}")
+            for c in p.port_conflicts + p.host_conflicts + p.errors:
+                hint(c)
+        print()
+
+    if not cleared:
+        die("Nothing to apply — no products cleared all checks.")
+
+    info(f"About to register {len(cleared)} product(s) with cft:")
+    for p in cleared:
+        print(f"\n  {BOLD}{p.name}{RESET}")
+        for r in p.routes:
+            print(f"    --route {r.hostname}={r.target}  {DIM}(from {r.source}){RESET}")
+    print()
+
+    if not assume_yes:
+        resp = input("Proceed? [y/N] ").strip().lower()
+        if resp not in ("y", "yes"):
+            print("Aborted.")
+            return
+
+    for p in cleared:
+        args = [cft, "add", p.name]
+        for r in p.routes:
+            args += ["--route", f"{r.hostname}={r.target}"]
+        print(f"\n{BOLD}→ {' '.join(args)}{RESET}")
+        rc = subprocess.run(args).returncode
+        if rc != 0:
+            bad(f"cft add failed for {p.name} (exit {rc})")
+        else:
+            ok(f"{p.name} registered")
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Subcommands
+# ────────────────────────────────────────────────────────────────────────
+def _default_products_dir() -> Path:
+    """Caller can override with --products. Default: ./products under CWD,
+    falling back to ~/products."""
+    p = Path.cwd() / "products"
+    if p.exists():
+        return p
+    return Path.home() / "products"
+
+def cmd_scan(args):
+    products_dir = Path(args.products).expanduser().resolve() if args.products else _default_products_dir()
+    if not args.json:
+        info(f"Scanning {products_dir}")
+    products = discover_products(products_dir)
+    if not products:
+        if args.json:
+            print(json.dumps({"products": []}))
+        else:
+            warn("No products found. Each product directory must contain infra/.env (or .env).")
+        return
+    check_local_collisions(products)
+    port_bound = check_ports_bound(products)
+    remote_dns = check_remote_dns(products) if args.check_remote else None
+    if args.json:
+        render_report_json(products, port_bound, remote_dns)
+    else:
+        render_report(products, port_bound, remote_dns)
+
+def cmd_plan(args):
+    """scan + cross-check with config.yml + (always) check Cloudflare DNS."""
+    products_dir = Path(args.products).expanduser().resolve() if args.products else _default_products_dir()
+    if not args.json:
+        info(f"Planning against {products_dir}")
+    products = discover_products(products_dir)
+    if not products:
+        if args.json:
+            print(json.dumps({"products": []}))
+        else:
+            warn("No products found.")
+        return
+    check_local_collisions(products)
+    check_against_cft(products)
+    port_bound = check_ports_bound(products)
+    remote_dns = check_remote_dns(products)
+    if args.json:
+        render_report_json(products, port_bound, remote_dns)
+    else:
+        render_report(products, port_bound, remote_dns)
+        any_conflicts = any(not p.clean for p in products)
+        if any_conflicts:
+            warn("Some products have conflicts. Review above, fix, then re-run `cfb plan`.")
+            print(f"  {DIM}When clean, run: cfb apply{RESET}\n")
+            sys.exit(2)
+        else:
+            ok("All products clear. Run `cfb apply` to register them.\n")
+
+def cmd_apply(args):
+    products_dir = Path(args.products).expanduser().resolve() if args.products else _default_products_dir()
+    info(f"Applying products from {products_dir}")
+    products = discover_products(products_dir)
+    if not products:
+        die("No products found.")
+    check_local_collisions(products)
+    check_against_cft(products)
+    check_ports_bound(products)
+    check_remote_dns(products)
+    apply_products(products, assume_yes=args.yes, only=args.only)
+
+def cmd_status(args):
+    """Brief: tunnel + how many products live."""
+    info("cf-bridge status")
+    if not CFT_CONFIG.exists():
+        bad(f"{CFT_CONFIG} not found. Run `cft init` first.")
+        return
+    cfg = load_cft_config()
+    uuid = cfg.get("tunnel", "(unset)")
+    blocks = cft_block_map(CFT_CONFIG.read_text())
+    print(f"  Tunnel UUID: {uuid}")
+    print(f"  Registered products: {len(blocks)}")
+    for name, hosts in blocks.items():
+        print(f"    · {name}: {', '.join(hosts) if hosts else '(no hostnames)'}")
+    # Token health
+    tok = _load_cf_token()
+    if tok:
+        try:
+            _verify_token(tok)
+            ok("Cloudflare API token: active")
+        except Exception as e:
+            bad(f"Cloudflare API token check failed: {e}")
+    else:
+        warn(f"No CLOUDFLARE_API_TOKEN found (looked in {CFT_ENV} and env)")
+
+def cmd_remove(args):
+    cft = _cft_path()
+    cmd = [cft, "remove", args.name]
+    if args.yes:
+        cmd.append("-y")
+    subprocess.run(cmd)
+
+def cmd_doctor(args):
+    info("cf-bridge doctor")
+    problems = 0
+    if shutil.which("cft"):
+        ok("cft on PATH")
+    else:
+        bad("cft not on PATH — install cf-tunnel first")
+        problems += 1
+    if shutil.which("cloudflared"):
+        ok("cloudflared on PATH")
+    else:
+        bad("cloudflared not installed")
+        problems += 1
+    if CFT_CONFIG.exists():
+        ok(f"{CFT_CONFIG} present")
+        cfg = load_cft_config()
+        if cfg.get("tunnel"):
+            ok(f"tunnel UUID: {cfg['tunnel']}")
+        else:
+            warn("config.yml has no tunnel UUID — run `cft init`")
+            problems += 1
+    else:
+        bad(f"{CFT_CONFIG} missing — run `cft init`")
+        problems += 1
+    tok = _load_cf_token()
+    if tok:
+        try:
+            _verify_token(tok)
+            ok("API token verifies")
+        except Exception as e:
+            bad(f"API token: {e}")
+            problems += 1
+    else:
+        warn("CLOUDFLARE_API_TOKEN not set — remote DNS checks will be skipped")
+    print()
+    if problems == 0:
+        ok("All good. Try: cfb plan --products /path/to/products")
+    else:
+        bad(f"{problems} problem(s) found.")
+        sys.exit(1)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# CLI plumbing
+# ────────────────────────────────────────────────────────────────────────
+def make_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cfb",
+        description="Cloudflare Bridge — multi-product orchestrator over cft.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("scan", help="Walk products/ and print a ports + hostnames report (read-only)")
+    s.add_argument("--products", help="Path to products dir (default: ./products or ~/products)")
+    s.add_argument("--check-remote", action="store_true",
+                   help="Also query Cloudflare DNS for each hostname (slow but thorough)")
+    s.add_argument("--json", action="store_true", help="JSON output")
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser("plan", help="Full pre-flight: ports + cft config + Cloudflare DNS")
+    s.add_argument("--products", help="Path to products dir")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_plan)
+
+    s = sub.add_parser("apply", help="Register cleared products with cft (interactive)")
+    s.add_argument("--products", help="Path to products dir")
+    s.add_argument("--only", help="Only apply the named product")
+    s.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+    s.set_defaults(func=cmd_apply)
+
+    s = sub.add_parser("status", help="Tunnel + registered products summary")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("remove", help="Unregister a product (delegates to cft remove)")
+    s.add_argument("name")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.set_defaults(func=cmd_remove)
+
+    s = sub.add_parser("doctor", help="Sanity-check installation + token")
+    s.set_defaults(func=cmd_doctor)
+
+    return p
+
+def main():
+    args = make_parser().parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
+
+if __name__ == "__main__":
+    main()

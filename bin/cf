@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""
+cf — the single UX for the cf-stack (cft + cfb + cfd).
+
+Use it three ways:
+
+  1. Bare:           cf            — interactive menu of tasks
+  2. Task verbs:     cf setup, cf adopt, cf list, cf check, cf publish, cf remove
+  3. Power-user:     cf tunnel ...   → forwards to cft
+                     cf bridge ...   → forwards to cfb
+                     cf discover ... → forwards to cfd
+
+The verbs are intentionally workflow-shaped, not tool-shaped: they reflect
+what you actually want to do (adopt a new app, check what's pending,
+publish cleared products) rather than which binary needs to be invoked.
+
+Configuration:
+  CF_PRODUCTS_DIR  default: ~/products
+  CF_CODE_DIR      default: ~/code
+  Override per-command with --products / --code, or set in ~/.config/cf/config.
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Pretty printing
+# ────────────────────────────────────────────────────────────────────────
+def _c(code): return f"\033[{code}m" if sys.stdout.isatty() else ""
+RESET, BOLD, DIM = _c(0), _c(1), _c(2)
+RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA = _c(31), _c(32), _c(33), _c(34), _c(36), _c(35)
+
+def info(msg): print(f"{BOLD}{msg}{RESET}")
+def ok(msg):   print(f"{GREEN}✓{RESET} {msg}")
+def warn(msg): print(f"{YELLOW}!{RESET} {msg}")
+def bad(msg):  print(f"{RED}✗{RESET} {msg}")
+def hint(msg): print(f"  {DIM}{msg}{RESET}")
+def die(msg, code=1):
+    print(f"{RED}✗{RESET} {msg}", file=sys.stderr); sys.exit(code)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Config
+# ────────────────────────────────────────────────────────────────────────
+CONFIG_PATH = Path.home() / ".config" / "cf" / "config"
+
+@dataclass
+class Config:
+    products_dir: Path
+    code_dir: Path
+
+    @classmethod
+    def load(cls) -> "Config":
+        products = Path(os.environ.get("CF_PRODUCTS_DIR", "")).expanduser() if os.environ.get("CF_PRODUCTS_DIR") else None
+        code = Path(os.environ.get("CF_CODE_DIR", "")).expanduser() if os.environ.get("CF_CODE_DIR") else None
+        if CONFIG_PATH.exists():
+            for line in CONFIG_PATH.read_text().splitlines():
+                line = line.split("#", 1)[0].strip()
+                if "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                k, v = k.strip(), v.strip().strip("'\"")
+                if k == "CF_PRODUCTS_DIR" and not products:
+                    products = Path(v).expanduser()
+                elif k == "CF_CODE_DIR" and not code:
+                    code = Path(v).expanduser()
+        return cls(
+            products_dir=products or (Path.home() / "products"),
+            code_dir=code or (Path.home() / "code"),
+        )
+
+    def save(self) -> None:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(
+            f"# cf configuration — edit as needed\n"
+            f"CF_PRODUCTS_DIR={self.products_dir}\n"
+            f"CF_CODE_DIR={self.code_dir}\n"
+        )
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Locate the three tools
+# ────────────────────────────────────────────────────────────────────────
+def _resolve_tool(name: str) -> str:
+    """Find cft / cfb / cfd. Looks in PATH first, then in our sibling install.
+
+    When `cf` lives at <stack>/bin/cf, the sibling tools live at
+    <stack>/tools/<tool-dir>/<tool-name>. Production install puts symlinks
+    in /usr/local/bin and that's what PATH should find."""
+    in_path = shutil.which(name)
+    if in_path:
+        return in_path
+    # Fallback: sibling location relative to this script
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "tools" / f"cf-{ {'cft': 'tunnel', 'cfb': 'bridge', 'cfd': 'discover'}[name] }" / name,
+    ]
+    for c in candidates:
+        if c.exists() and os.access(c, os.X_OK):
+            return str(c)
+    die(f"`{name}` not found on PATH and not in the bundled tools/ dir.\n"
+        f"Run the master install script first:  {Path(__file__).parent.parent}/install.sh")
+
+def _run(name: str, *args: str, check: bool = True) -> int:
+    cmd = [_resolve_tool(name), *args]
+    sys.stdout.flush()  # Ensure any buffered headers print before the subprocess writes
+    rc = subprocess.run(cmd).returncode
+    if check and rc != 0:
+        sys.exit(rc)
+    return rc
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Interactive helpers
+# ────────────────────────────────────────────────────────────────────────
+def prompt(question: str, default: Optional[str] = None) -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        ans = input(f"{question}{suffix}: ").strip()
+    except EOFError:
+        return default or ""
+    return ans or (default or "")
+
+def confirm(question: str, default: bool = False) -> bool:
+    suffix = "Y/n" if default else "y/N"
+    try:
+        ans = input(f"{question} [{suffix}] ").strip().lower()
+    except EOFError:
+        return default
+    if not ans:
+        return default
+    return ans in ("y", "yes")
+
+def menu(title: str, options: list[tuple[str, str, str]]) -> str:
+    """options is list of (key, label, description). Returns the chosen key."""
+    info(title)
+    print()
+    for i, (key, label, desc) in enumerate(options, 1):
+        print(f"  {BOLD}{i}.{RESET} {CYAN}{label:<22}{RESET}  {DIM}{desc}{RESET}")
+    print(f"  {BOLD}q.{RESET} {DIM}quit{RESET}")
+    print()
+    while True:
+        try:
+            ans = input("Choose: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return "q"
+        if ans == "q":
+            return "q"
+        try:
+            n = int(ans)
+            if 1 <= n <= len(options):
+                return options[n - 1][0]
+        except ValueError:
+            pass
+        for key, label, _ in options:
+            if ans == key or ans == label.lower():
+                return key
+        warn("Pick a number, a key, or 'q'.")
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Tasks — each one is a high-level workflow built on cft/cfb/cfd
+# ────────────────────────────────────────────────────────────────────────
+def task_setup(args, cfg: Config):
+    """First-time host setup. Walks through cft init + creates products/code dirs."""
+    info("First-time setup")
+    print()
+
+    # 1. Initialize the tunnel
+    print(f"  This will run {BOLD}cft init{RESET} to create your Cloudflare tunnel,")
+    print(f"  install cloudflared, write ~/.cloudflared/config.yml, and install")
+    print(f"  the systemd service. You'll need a Cloudflare API token ready.")
+    print()
+    if confirm("Initialize the tunnel now?", default=True):
+        _run("cft", "init", check=False)
+    else:
+        hint("Skipped. Run `cf setup` again or `cft init` directly when ready.")
+
+    # 2. Set up directories
+    print()
+    info("Workspace directories")
+    products = prompt("Where do live products live?", str(cfg.products_dir))
+    code = prompt("Where do source repos live (for adoption)?", str(cfg.code_dir))
+    cfg.products_dir = Path(products).expanduser().resolve()
+    cfg.code_dir = Path(code).expanduser().resolve()
+    cfg.products_dir.mkdir(parents=True, exist_ok=True)
+    cfg.code_dir.mkdir(parents=True, exist_ok=True)
+    cfg.save()
+    ok(f"products: {cfg.products_dir}")
+    ok(f"code:     {cfg.code_dir}")
+    hint(f"Saved to {CONFIG_PATH}")
+
+    # 3. Verify the chain
+    print()
+    info("Verifying installation")
+    _run("cfb", "doctor", check=False)
+
+
+def task_adopt(args, cfg: Config):
+    """Walk a source tree through: scan → emit .env → review → plan → apply.
+
+    Steps:
+      1. Pick a source directory (interactive if not given).
+      2. Run `cfd scan` and show what was detected.
+      3. Choose a target product name.
+      4. Run `cfd emit --format env` to draft an infra/.env (won't overwrite).
+      5. Open the .env in $EDITOR for review.
+      6. Run `cfb plan` to surface conflicts.
+      7. If clean, offer `cfb apply`.
+    """
+    src = Path(args.source).expanduser().resolve() if args.source else None
+    if src is None:
+        # Try to find candidate dirs under cfg.code_dir
+        candidates = []
+        if cfg.code_dir.exists():
+            candidates = [p for p in sorted(cfg.code_dir.iterdir())
+                          if p.is_dir() and not p.name.startswith(".")]
+        if candidates:
+            info(f"Source repositories under {cfg.code_dir}:")
+            for i, c in enumerate(candidates, 1):
+                print(f"  {BOLD}{i}.{RESET} {c.name}")
+            print(f"  {BOLD}o.{RESET} other path")
+            print()
+            ans = prompt("Pick one", "1")
+            if ans == "o":
+                src = Path(prompt("Path to source")).expanduser().resolve()
+            else:
+                try:
+                    src = candidates[int(ans) - 1]
+                except (ValueError, IndexError):
+                    die("Invalid choice.")
+        else:
+            src = Path(prompt("Path to source repo")).expanduser().resolve()
+    if not src.is_dir():
+        die(f"Not a directory: {src}")
+
+    # Step 1: scan
+    print()
+    info(f"Step 1/5 — Scanning {src}")
+    print()
+    _run("cfd", "scan", str(src))
+
+    # Step 2: pick product name
+    print()
+    info("Step 2/5 — Product name")
+    name = prompt("Adopt as product named", src.name)
+    target_dir = cfg.products_dir / name
+    target_env = target_dir / "infra" / ".env"
+    if target_env.exists():
+        warn(f"{target_env} already exists.")
+        if not confirm("Overwrite?", default=False):
+            hint("Aborting. Run again with a different name, or edit the file by hand.")
+            return
+
+    # Step 3: emit
+    print()
+    info(f"Step 3/5 — Drafting infra/.env")
+    target_env.parent.mkdir(parents=True, exist_ok=True)
+    _run("cfd", "emit", str(src), "--format", "env", "-o", str(target_env))
+
+    # Step 4: review
+    print()
+    info("Step 4/5 — Review")
+    print(f"  Drafted infra/.env at: {BOLD}{target_env}{RESET}")
+    print(f"  Open it in your editor and fill in anything cfd couldn't infer")
+    print(f"  (usually the APP_HOSTNAME / API_HOSTNAME if they weren't declared).")
+    print()
+    if confirm("Open the .env in $EDITOR now?", default=True):
+        editor = os.environ.get("EDITOR", "nano")
+        subprocess.run([editor, str(target_env)])
+
+    # Step 5: plan + apply
+    print()
+    info("Step 5/5 — Pre-flight + apply")
+    print()
+    rc = _run("cfb", "plan", "--products", str(cfg.products_dir), check=False)
+    if rc == 0:
+        if confirm("Plan is clean. Register with the tunnel now?", default=True):
+            apply_rc = _run("cfb", "apply", "--products", str(cfg.products_dir),
+                            "--only", name, "-y", check=False)
+            print()
+            if apply_rc == 0:
+                ok(f"{name} adopted and live.")
+                hint(f"Next: bring the product up (docker compose, your run script, etc.).")
+                hint(f"      Check status any time: cf list")
+            else:
+                bad(f"`cfb apply` failed (exit {apply_rc}). "
+                    f"The .env was written but the tunnel was not updated.")
+                hint("Common cause: cft not installed yet. Run: cf doctor")
+        else:
+            hint("Configured. Publish later with: cf publish")
+    elif rc == 2:
+        warn("Pre-flight reported conflicts (see above).")
+        hint("Edit the offending product(s) and re-run: cf check && cf publish")
+    else:
+        bad(f"Pre-flight failed unexpectedly (exit {rc}).")
+
+
+def task_list(args, cfg: Config):
+    """Show everything: tunnel status, registered products, products waiting."""
+    info("Tunnel + bridge status")
+    _run("cfb", "status", check=False)
+    print()
+    info(f"Products in {cfg.products_dir}")
+    if not cfg.products_dir.exists():
+        hint("(directory does not exist)")
+        return
+    children = sorted(p for p in cfg.products_dir.iterdir() if p.is_dir())
+    if not children:
+        hint("(empty)")
+        return
+    for c in children:
+        env_path = c / "infra" / ".env"
+        has_env = env_path.exists() or (c / ".env").exists()
+        status = f"{GREEN}configured{RESET}" if has_env else f"{DIM}no infra/.env{RESET}"
+        print(f"  · {BOLD}{c.name}{RESET}  {status}")
+
+
+def task_check(args, cfg: Config):
+    """Run the full pre-flight (cfb plan)."""
+    _run("cfb", "plan", "--products", str(cfg.products_dir), check=False)
+
+
+def task_publish(args, cfg: Config):
+    """Apply: register every cleared product with the tunnel."""
+    if args.only:
+        _run("cfb", "apply", "--products", str(cfg.products_dir),
+             "--only", args.only, check=False)
+    elif args.yes:
+        _run("cfb", "apply", "--products", str(cfg.products_dir), "-y", check=False)
+    else:
+        _run("cfb", "apply", "--products", str(cfg.products_dir), check=False)
+
+
+def task_remove(args, cfg: Config):
+    """Remove a product's tunnel registration. Source files are not touched."""
+    name = args.name
+    if not name:
+        # Show registered services and let the user pick
+        info("Pick a product to remove from the tunnel")
+        print()
+        _run("cft", "list", check=False)
+        print()
+        name = prompt("Name to remove (q to cancel)")
+        if name.lower() == "q" or not name:
+            return
+    if not confirm(f"Remove '{name}' from the tunnel and its Cloudflare DNS?",
+                   default=False):
+        return
+    _run("cft", "remove", name, "-y", check=False)
+
+
+def task_doctor(args, cfg: Config):
+    """Run all three doctors."""
+    _run("cfb", "doctor", check=False)
+    print()
+    _run("cfd", "doctor", check=False)
+
+
+def task_remote(args, cfg: "Config"):
+    """Zero-Trust remote access — forwards to cfr."""
+    extra = getattr(args, "args", None) or []
+    if not extra:
+        print("cfr — Zero-Trust remote access. Examples:")
+        print("  cf remote ssh  mybox --hostname ssh.example.com --allow you@example.com")
+        print("  cf remote rdp  winbox --ip 10.0.0.5 --domain rdp.example.com --allow you@example.com")
+        print("  cf remote vnc  linbox --ip 10.0.0.7 --domain vnc.example.com --allow you@example.com")
+        print("  cf remote doctor | list | remove NAME     (add --plan to any write for a dry run)")
+        return
+    os.execvp("cfr", ["cfr"] + extra)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Interactive task picker — `cf` with no args
+# ────────────────────────────────────────────────────────────────────────
+def interactive(cfg: Config):
+    print(f"{BOLD}cf — Cloudflare tunnel + product orchestrator{RESET}")
+    print(f"{DIM}products: {cfg.products_dir}{RESET}")
+    print(f"{DIM}code:     {cfg.code_dir}{RESET}")
+    print()
+    options = [
+        ("setup",   "Setup",        "Initialize the tunnel and workspace (run once)"),
+        ("adopt",   "Adopt",        "Bring a source repo under management"),
+        ("list",    "List",         "Show tunnel status + all products"),
+        ("check",   "Check",        "Pre-flight: find conflicts before publishing"),
+        ("publish", "Publish",      "Register cleared products with the tunnel"),
+        ("remove",  "Remove",       "Unregister a product (source files untouched)"),
+        ("doctor",  "Doctor",       "Verify all three tools are healthy"),
+        ("remote",  "Remote",       "Zero-Trust SSH / browser-RDP access (cfr)"),
+    ]
+    choice = menu("What would you like to do?", options)
+    if choice == "q":
+        return
+    # Re-dispatch via a synthetic argparse object
+    class A: pass
+    a = A()
+    a.source = None
+    a.only = None
+    a.yes = False
+    a.name = None
+    a.args = []
+    fn = {
+        "setup":   task_setup,
+        "adopt":   task_adopt,
+        "list":    task_list,
+        "check":   task_check,
+        "publish": task_publish,
+        "remove":  task_remove,
+        "doctor":  task_doctor,
+        "remote":  task_remote,
+    }[choice]
+    print()
+    fn(a, cfg)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# CLI plumbing
+# ────────────────────────────────────────────────────────────────────────
+def make_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cf",
+        description="The Cloudflare tunnel + products UX. Run `cf` alone for an interactive menu.",
+        epilog="Power-user: cf tunnel ... → cft, cf bridge ... → cfb, cf discover ... → cfd",
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("setup", help="First-time setup: cft init + workspace dirs")
+    s.set_defaults(func=task_setup)
+
+    s = sub.add_parser("remote", help="Zero-Trust SSH / browser-RDP publishing (cfr)")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="forwarded to cfr")
+    s.set_defaults(func=task_remote)
+
+    s = sub.add_parser("adopt", help="Walk a source repo through scan → review → publish")
+    s.add_argument("source", nargs="?", help="Path to source repo (interactive if omitted)")
+    s.set_defaults(func=task_adopt)
+
+    s = sub.add_parser("list", help="Tunnel status + all products + their state")
+    s.set_defaults(func=task_list)
+
+    s = sub.add_parser("check", help="Pre-flight all products for conflicts (cfb plan)")
+    s.set_defaults(func=task_check)
+
+    s = sub.add_parser("publish", help="Register cleared products with the tunnel")
+    s.add_argument("--only", help="Only publish this product")
+    s.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+    s.set_defaults(func=task_publish)
+
+    s = sub.add_parser("remove", help="Unregister a product from the tunnel")
+    s.add_argument("name", nargs="?", help="Product name (interactive if omitted)")
+    s.set_defaults(func=task_remove)
+
+    s = sub.add_parser("doctor", help="Verify all three tools are healthy")
+    s.set_defaults(func=task_doctor)
+
+    # Note: tunnel/bridge/discover passthrough verbs are handled in main()
+    # BEFORE argparse runs, so that flags like --help reach the inner tool.
+    # We document them in the epilog instead of registering them here.
+
+    return p
+
+def main():
+    # Bare `cf` → interactive menu
+    if len(sys.argv) == 1:
+        cfg = Config.load()
+        try:
+            interactive(cfg)
+        except KeyboardInterrupt:
+            print("\nAborted.")
+        return
+
+    # Passthrough verbs need special handling so that flags like `--help`
+    # reach the inner tool instead of being eaten by argparse.
+    passthrough_map = {"tunnel": "cft", "bridge": "cfb", "discover": "cfd"}
+    first = sys.argv[1]
+    if first in passthrough_map:
+        rest = sys.argv[2:]
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        _run(passthrough_map[first], *rest, check=False)
+        return
+
+    parser = make_parser()
+    args = parser.parse_args()
+    cfg = Config.load()
+
+    if not args.cmd:
+        parser.print_help()
+        return
+
+    try:
+        args.func(args, cfg)
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
+
+if __name__ == "__main__":
+    main()
