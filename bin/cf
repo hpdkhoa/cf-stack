@@ -37,6 +37,13 @@ from typing import Optional
 # ────────────────────────────────────────────────────────────────────────
 def _c(code): return f"\033[{code}m" if sys.stdout.isatty() else ""
 RESET, BOLD, DIM = _c(0), _c(1), _c(2)
+if sys.platform == "win32":
+    # the ✓ and → marks: a Windows pipe or old console defaults to cp1252 and would raise
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA = _c(31), _c(32), _c(33), _c(34), _c(36), _c(35)
 
 def info(msg): print(f"{BOLD}{msg}{RESET}")
@@ -111,7 +118,9 @@ def _resolve_tool(name: str) -> str:
         f"Run the master install script first:  {Path(__file__).parent.parent}/install.sh")
 
 def _run(name: str, *args: str, check: bool = True) -> int:
-    cmd = [_resolve_tool(name), *args]
+    tool = _resolve_tool(name)
+    # Windows can't run a script by its shebang: hand it to this Python
+    cmd = [sys.executable, tool, *args] if sys.platform == "win32" and not tool.lower().endswith((".exe", ".cmd", ".bat")) else [tool, *args]
     sys.stdout.flush()  # Ensure any buffered headers print before the subprocess writes
     rc = subprocess.run(cmd).returncode
     if check and rc != 0:
