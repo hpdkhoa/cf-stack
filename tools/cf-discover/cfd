@@ -210,6 +210,17 @@ GO_LISTEN_RE = re.compile(
     )
     """
 )
+# flag defaults: flag.String("listen", "127.0.0.1:8740", ...) or flag.Int("port", 8080, ...)
+GO_FLAG_RE = re.compile(
+    r"""(?x)
+    flag\.(?:String|Int)(?:Var)?\s*\(\s*(?:&\w+\s*,\s*)?
+    ["`](?:listen|addr|address|http|http-addr|httpAddr|bind|port)["`]\s*,\s*
+    (?:["`](?:[\w.\-]+|\[[0-9a-fA-F:]+\])?:(\d{2,5})["`] | (\d{2,5})\b)
+    """
+)
+# a WebSocket server: cloudflared carries it with no settings, but idle sockets close after ~100 s
+GO_WS_RE = re.compile(r"gorilla/websocket|nhooyr\.io/websocket|coder/websocket|golang\.org/x/net/websocket"
+                      r"|Sec-WebSocket-Accept|Upgrade:\s*websocket", re.IGNORECASE)
 GO_ADDR_VAR_RE = re.compile(
     r"""(?x)
     \b(?:addr|listenAddr|port|httpAddr)\s*[:=]+\s*
@@ -231,13 +242,16 @@ def detect_go(root: Path) -> Optional[Service]:
 
     # Scan .go files for ListenAndServe-shaped calls
     found = set()
+    websocket = False
     for f in walk(root, max_depth=6):
         if f.suffix != ".go":
             continue
         text = read_text(f)
         if not text:
             continue
-        for m in GO_LISTEN_RE.finditer(text):
+        if not f.name.endswith("_test.go") and GO_WS_RE.search(text):
+            websocket = True
+        for m in list(GO_LISTEN_RE.finditer(text)) + list(GO_FLAG_RE.finditer(text)):
             for g in m.groups():
                 if g:
                     found.add((int(g), str(f.relative_to(root)), "high"))
@@ -252,6 +266,9 @@ def detect_go(root: Path) -> Optional[Service]:
 
     if not svc.ports:
         svc.notes.append("No Listen/Run port found; Go binary's port may come from env.")
+    if websocket:
+        svc.notes.append("WebSocket server: route it as http:// (cloudflared upgrades it); "
+                         "ping more often than every 100 s or the edge closes idle sockets.")
     return svc
 
 
