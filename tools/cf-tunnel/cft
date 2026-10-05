@@ -178,7 +178,9 @@ def is_catchall(rule: dict) -> bool:
     return not rule.get("hostname") and not rule.get("path")
 
 def remote_get(token: str) -> dict:
-    result = cf("GET", remote_path(), token) or {}
+    # a dashboard tunnel with no public hostname yet has no stored configuration: start from an empty one,
+    # and the first PUT creates it
+    result = cf("GET", remote_path(), token, missing_ok=True) or {}
     cfg = result.get("config") or {}
     cfg["ingress"] = cfg.get("ingress") or []
     return cfg
@@ -250,8 +252,9 @@ def find_tunnel_ids() -> Optional[tuple]:
 # ────────────────────────────────────────────────────────────────────────
 # Cloudflare API
 # ────────────────────────────────────────────────────────────────────────
-def cf(method: str, path: str, token: str, body=None):
-    """Call the Cloudflare API. Returns parsed `result` on success, raises on failure."""
+def cf(method: str, path: str, token: str, body=None, missing_ok: bool = False):
+    """Call the Cloudflare API. Returns parsed `result` on success, raises on failure.
+    With missing_ok, a "not found" answer returns None instead."""
     url = f"{CF_API}{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -266,6 +269,12 @@ def cf(method: str, path: str, token: str, body=None):
         except Exception:
             die(f"HTTP {e.code} {url}")
         msg = "; ".join(err.get("message", "") for err in payload.get("errors", []))
+        if missing_ok and (e.code == 404 or "not found" in msg.lower()):
+            return None
+        if e.code in (401, 403) or "authentication error" in msg.lower():
+            msg += ("\nThe API token lacks a permission. It needs Zone · DNS · Edit"
+                    + (", and for a remote tunnel Account · Cloudflare Tunnel · Edit" if "/cfd_tunnel/" in path else "")
+                    + ".\nEdit it at https://dash.cloudflare.com/profile/api-tokens")
         die(f"Cloudflare API error ({method} {path}): {msg}")
     if not payload.get("success", False):
         msg = "; ".join(err.get("message", "") for err in payload.get("errors", []))
@@ -447,9 +456,14 @@ def cmd_init_remote(args):
     set_env_values({"CLOUDFLARE_ACCOUNT_ID": ids[0], "CLOUDFLARE_TUNNEL_ID": ids[1]})
     ok(f"Tunnel {ids[1]} saved to {ENV_FILE}")
     ask_api_token(remote=True)
-    cfg = remote_get(get_api_token())
+    token = get_api_token()
+    tunnel = cf("GET", f"/accounts/{ids[0]}/cfd_tunnel/{ids[1]}", token) or {}
+    cfg = remote_get(token)
     hosts = [r["hostname"] for r in cfg["ingress"] if r.get("hostname")]
-    ok(f"API access works: the tunnel has {len(hosts)} route(s)")
+    ok(f"API access works: tunnel '{tunnel.get('name', '?')}' has {len(hosts)} route(s)")
+    if tunnel.get("config_src") == "local":
+        warn("Cloudflare lists this tunnel as configured from a local file. cloudflared reads its routes from\n"
+             "  that file, so routes cft uploads may not take effect. Check that cloudflared runs with --token only.")
     if CONFIG.exists():
         warn(f"{CONFIG} also exists. cft now uses the remote tunnel; remove the two IDs from .env to go back.")
     print()
