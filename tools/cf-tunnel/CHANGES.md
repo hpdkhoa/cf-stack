@@ -1,5 +1,19 @@
 # Changes
 
+## v1.1 — Remote tunnels and Windows
+
+- `cft init --remote` adopts a dashboard tunnel that runs with `--token`. It reads the
+  account and tunnel IDs from the token in the cloudflared service and keeps nothing else.
+- `add`, `remove`, `list`, `show`, `edit`, `sync` and `status` work on the remote
+  ingress through the API. Labels live in `~/.cloudflared/cft-labels.json`.
+- `add` refuses a hostname that another label owns.
+- `sync` no longer posts the same CNAME twice when one hostname has several path rules.
+- `status` shows the tunnel health and its edge connections, and reads the service state
+  on Windows too.
+- Windows: `reload` restarts the service, `edit` falls back to Notepad, and the output
+  is UTF-8 so the marks don't crash a cp1252 console.
+- `$CLOUDFLARE_API_TOKEN` now wins over `.env`, as the README always said.
+
 ## v1.0 — Standalone release
 
 `cft` is now distributed as its own repository, independent of any specific

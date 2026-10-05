@@ -23,13 +23,26 @@ Config files (all under ~/.cloudflared/):
   <UUID>.json                               tunnel credentials (auto-created by `init`)
   .env                                      CLOUDFLARE_API_TOKEN=...
 
+Two kinds of tunnel:
+  local   cloudflared runs with --config config.yml. cft edits that file.
+  remote  cloudflared runs with --token (a tunnel made in the dashboard, the usual
+          Windows service). Its ingress lives at Cloudflare, so cft edits it through
+          the API. `cft init --remote` finds the token in the cloudflared service and
+          saves only the account and tunnel IDs to .env:
+            CLOUDFLARE_ACCOUNT_ID=...  CLOUDFLARE_TUNNEL_ID=...
+          The labels live in cft-labels.json beside .env, because the API keeps no
+          comments. When both IDs are set, cft uses the remote tunnel.
+
 Requirements:
   Python 3.8+, PyYAML, cloudflared binary on PATH.
   A Cloudflare API token with Zone:DNS:Edit on the zones you'll tunnel.
+  Remote tunnels also need Account:Cloudflare Tunnel:Edit.
+  Works on Linux, macOS and Windows (run it as `python cft ...` there).
 """
 
 from __future__ import annotations
 import argparse
+import base64
 import json
 import os
 import re
@@ -58,7 +71,16 @@ CF_API = "https://api.cloudflare.com/client/v4"
 CF_DIR = Path.home() / ".cloudflared"
 CONFIG = CF_DIR / "config.yml"
 ENV_FILE = CF_DIR / ".env"
+LABELS_FILE = CF_DIR / "cft-labels.json"
 DEFAULT_TUNNEL_NAME = "server-tunnel"
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    # the ✓ and → marks: a Windows pipe or old console defaults to cp1252 and would raise
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
 # ────────────────────────────────────────────────────────────────────────
 # Pretty printing
@@ -114,11 +136,116 @@ def load_env() -> dict:
 
 def get_api_token() -> str:
     env = load_env()
-    tok = env.get("CLOUDFLARE_API_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN")
+    tok = os.environ.get("CLOUDFLARE_API_TOKEN") or env.get("CLOUDFLARE_API_TOKEN")
     if not tok:
         die(f"CLOUDFLARE_API_TOKEN not set. Add to {ENV_FILE} or export it.\n"
-            "Token needs Zone:DNS:Edit on the relevant zones.")
+            "Token needs Zone:DNS:Edit on the relevant zones"
+            + (" and Account:Cloudflare Tunnel:Edit." if remote_ids() else "."))
     return tok
+
+def set_env_values(values: dict) -> None:
+    """Add or replace KEY=value lines in .env, keeping every other line. chmod 600."""
+    CF_DIR.mkdir(parents=True, exist_ok=True)
+    lines = ENV_FILE.read_text().splitlines() if ENV_FILE.exists() else []
+    left = dict(values)
+    for i, line in enumerate(lines):
+        k = line.split("=", 1)[0].strip()
+        if k in left:
+            lines[i] = f"{k}={left.pop(k)}"
+    lines += [f"{k}={v}" for k, v in left.items()]
+    old_umask = os.umask(0o077)
+    try:
+        ENV_FILE.write_text("\n".join(lines) + "\n")
+        os.chmod(ENV_FILE, 0o600)
+    finally:
+        os.umask(old_umask)
+
+# ────────────────────────────────────────────────────────────────────────
+# Remote tunnels: the ingress lives at Cloudflare (cloudflared runs with --token)
+# ────────────────────────────────────────────────────────────────────────
+def remote_ids() -> Optional[tuple]:
+    """(account_id, tunnel_id) when cft manages a remote tunnel, else None."""
+    env = load_env()
+    a = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or env.get("CLOUDFLARE_ACCOUNT_ID")
+    t = os.environ.get("CLOUDFLARE_TUNNEL_ID") or env.get("CLOUDFLARE_TUNNEL_ID")
+    return (a, t) if a and t else None
+
+def remote_path() -> str:
+    a, t = remote_ids()
+    return f"/accounts/{a}/cfd_tunnel/{t}/configurations"
+
+def is_catchall(rule: dict) -> bool:
+    return not rule.get("hostname") and not rule.get("path")
+
+def remote_get(token: str) -> dict:
+    result = cf("GET", remote_path(), token) or {}
+    cfg = result.get("config") or {}
+    cfg["ingress"] = cfg.get("ingress") or []
+    return cfg
+
+def remote_put(token: str, cfg: dict) -> None:
+    """Upload the ingress, with exactly one catch-all and it last (cloudflared refuses anything else)."""
+    rules = [r for r in cfg.get("ingress", []) if not is_catchall(r)]
+    catch = next((r for r in cfg.get("ingress", []) if is_catchall(r)), {"service": "http_status:404"})
+    cfg["ingress"] = rules + [catch]
+    cf("PUT", remote_path(), token, {"config": cfg})
+
+def load_labels() -> dict:
+    try:
+        return json.loads(LABELS_FILE.read_text()).get("services", {})
+    except (FileNotFoundError, ValueError):
+        return {}
+
+def save_labels(services: dict) -> None:
+    CF_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=CF_DIR, delete=False) as tmp:
+        json.dump({"tunnel": remote_ids()[1], "services": services}, tmp, indent=2)
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(LABELS_FILE)
+
+TOKEN_RE = re.compile(r"--token(?:=|\s+)[\"']?([A-Za-z0-9+/=_-]{40,})")
+TOKEN_FILE_RE = re.compile(r"--token-file(?:=|\s+)[\"']?([^\s\"']+)")
+
+def service_command_lines() -> list:
+    """The command lines cloudflared runs with as a service, from where each OS keeps them."""
+    out = []
+    if WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\cloudflared") as k:
+                out.append(str(winreg.QueryValueEx(k, "ImagePath")[0]))
+        except OSError:
+            pass
+    else:
+        for unit in ("/etc/systemd/system/cloudflared.service", "/lib/systemd/system/cloudflared.service",
+                     "/usr/lib/systemd/system/cloudflared.service"):
+            try:
+                out.append(Path(unit).read_text())
+            except OSError:
+                pass
+        plist = Path("/Library/LaunchDaemons/com.cloudflare.cloudflared.plist")
+        if plist.exists():
+            out.append(plist.read_text())
+    return out
+
+def find_tunnel_ids() -> Optional[tuple]:
+    """Read (account_id, tunnel_id) out of the tunnel token. The token's secret part is never kept or shown."""
+    tokens = [os.environ["TUNNEL_TOKEN"]] if os.environ.get("TUNNEL_TOKEN") else []
+    for text in service_command_lines():
+        tokens += TOKEN_RE.findall(text)
+        for path in TOKEN_FILE_RE.findall(text):
+            try:
+                tokens.append(Path(path).read_text().strip())
+            except OSError:
+                pass
+    for tok in tokens:
+        try:
+            data = json.loads(base64.b64decode(tok + "=" * (-len(tok) % 4)))
+            if data.get("a") and data.get("t"):
+                return (data["a"], data["t"])
+        except ValueError:
+            continue
+    return None
 
 # ────────────────────────────────────────────────────────────────────────
 # Cloudflare API
@@ -267,6 +394,15 @@ def build_block(name: str, routes: list[tuple[str, str]], host_passthrough: bool
 # ────────────────────────────────────────────────────────────────────────
 def reload_cloudflared() -> str:
     """SIGHUP cloudflared. Tries systemctl first, falls back to pkill -HUP."""
+    if remote_ids():
+        return "remote tunnel: Cloudflare sends the new ingress to cloudflared, nothing to reload"
+    if WINDOWS:
+        # no SIGHUP on Windows: restart the service (needs an admin shell)
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", "Restart-Service cloudflared"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return "cloudflared service restarted"
+        return "could not restart the cloudflared service — run `Restart-Service cloudflared` as admin"
     if shutil.which("systemctl"):
         r = subprocess.run(["systemctl", "reload", "cloudflared"], capture_output=True, text=True)
         if r.returncode == 0:
@@ -281,7 +417,49 @@ def reload_cloudflared() -> str:
 # ────────────────────────────────────────────────────────────────────────
 # Subcommands
 # ────────────────────────────────────────────────────────────────────────
+def ask_api_token(remote: bool) -> None:
+    env = load_env()
+    if env.get("CLOUDFLARE_API_TOKEN"):
+        ok(f"API token already set in {ENV_FILE}")
+        return
+    print("\ncft needs a Cloudflare API token with Zone:DNS:Edit"
+          + (" and Account:Cloudflare Tunnel:Edit." if remote else "."))
+    print("Create one: https://dash.cloudflare.com/profile/api-tokens (template: \"Edit zone DNS\""
+          + (", then add the account permission)" if remote else ")"))
+    token = input("Paste token: ").strip()
+    if not token:
+        die("No token given.")
+    set_env_values({"CLOUDFLARE_API_TOKEN": token})
+    ok(f"Token saved to {ENV_FILE} (chmod 600)")
+
+def cmd_init_remote(args):
+    """Adopt a tunnel that runs with --token: save its account and tunnel IDs, then check API access."""
+    info("Cloudflare Tunnel setup (remote tunnel)")
+    if args.account and args.tunnel:
+        ids = (args.account, args.tunnel)
+    else:
+        ids = find_tunnel_ids()
+        if not ids:
+            die("No tunnel token found in the cloudflared service or $TUNNEL_TOKEN.\n"
+                "Give the IDs instead: cft init --remote --account ACCOUNT_ID --tunnel TUNNEL_ID\n"
+                "(dashboard: Zero Trust → Networks → Tunnels → your tunnel)")
+        ok("Found the tunnel token in the cloudflared service (only its account and tunnel IDs are kept)")
+    set_env_values({"CLOUDFLARE_ACCOUNT_ID": ids[0], "CLOUDFLARE_TUNNEL_ID": ids[1]})
+    ok(f"Tunnel {ids[1]} saved to {ENV_FILE}")
+    ask_api_token(remote=True)
+    cfg = remote_get(get_api_token())
+    hosts = [r["hostname"] for r in cfg["ingress"] if r.get("hostname")]
+    ok(f"API access works: the tunnel has {len(hosts)} route(s)")
+    if CONFIG.exists():
+        warn(f"{CONFIG} also exists. cft now uses the remote tunnel; remove the two IDs from .env to go back.")
+    print()
+    info("Done. Next:")
+    print("  cft list                      the routes, with the dashboard ones under 'unlabelled'")
+    print("  cft add <name> --route HOST=URL")
+
 def cmd_init(args):
+    if args.remote:
+        return cmd_init_remote(args)
     info("Cloudflare Tunnel setup")
     # 1. cloudflared installed?
     if not shutil.which("cloudflared"):
@@ -338,24 +516,7 @@ ingress:
         ok(f"Config written to {CONFIG}")
 
     # 3. API token
-    env = load_env()
-    if env.get("CLOUDFLARE_API_TOKEN"):
-        ok(f"API token already set in {ENV_FILE}")
-    else:
-        print("\ncft needs a Cloudflare API token with Zone:DNS:Edit.")
-        print("Create one: https://dash.cloudflare.com/profile/api-tokens (template: \"Edit zone DNS\")")
-        token = input("Paste token: ").strip()
-        if not token:
-            die("No token given.")
-        old_umask = os.umask(0o077)
-        try:
-            with ENV_FILE.open("w") as f:
-                f.write("# Cloudflare API token used by cft for DNS reconciliation.\n")
-                f.write(f"CLOUDFLARE_API_TOKEN={token}\n")
-            os.chmod(ENV_FILE, 0o600)
-        finally:
-            os.umask(old_umask)
-        ok(f"Token saved to {ENV_FILE} (chmod 600)")
+    ask_api_token(remote=False)
 
     # 4. systemd service
     if shutil.which("systemctl") and sys.platform == "linux":
@@ -398,6 +559,8 @@ def cmd_add(args):
             die(f"Route '{r}' URL must start with http(s)://, ssh://, rdp://, vnc:// or tcp://")
         routes.append((host, url))
 
+    if remote_ids():
+        return remote_add(args, routes)
     block = build_block(args.name, routes, host_passthrough=not args.no_host_passthrough)
     changed, action = upsert_block(args.name, block)
     if changed:
@@ -411,7 +574,84 @@ def cmd_add(args):
         print()
         do_sync(dry_run=False, do_reload=not args.no_reload)
 
+def remote_add(args, routes):
+    token = get_api_token()
+    cfg = remote_get(token)
+    before = json.dumps(cfg["ingress"], sort_keys=True)
+    labels = load_labels()
+    wanted = {h for h, _ in routes}
+    for other, hosts in labels.items():
+        taken = wanted & set(hosts) if other != args.name else set()
+        if taken:
+            die(f"{', '.join(sorted(taken))} belongs to '{other}'. Remove it there first: cft remove {other}")
+    mine = set(labels.get(args.name, [])) | wanted
+    for r in cfg["ingress"]:
+        if r.get("hostname") in wanted and r.get("hostname") not in labels.get(args.name, []):
+            warn(f"{r['hostname']} already routes to {r.get('service')} (unlabelled): '{args.name}' takes it over")
+    new_rules = []
+    for host, url in routes:
+        rule = {"hostname": host, "service": url}
+        if not args.no_host_passthrough and url.startswith("http"):
+            rule["originRequest"] = {"httpHostHeader": host}
+        new_rules.append(rule)
+    kept = [r for r in cfg["ingress"] if r.get("hostname") not in mine and not is_catchall(r)]
+    catch = [r for r in cfg["ingress"] if is_catchall(r)]
+    cfg["ingress"] = kept + new_rules + catch
+    if json.dumps(cfg["ingress"], sort_keys=True) == before and set(labels.get(args.name, [])) == wanted:
+        ok(f"'{args.name}' already up to date — no changes")
+    else:
+        remote_put(token, cfg)
+        labels[args.name] = sorted(wanted)
+        save_labels(labels)
+        ok(f"set '{args.name}' with {len(routes)} route(s) on remote tunnel {remote_ids()[1]}")
+        for host, url in routes:
+            print(f"  · https://{host} → {url}")
+    if not args.no_sync:
+        print()
+        do_sync(dry_run=False, do_reload=False)
+
+def remote_remove(args):
+    labels = load_labels()
+    if args.name not in labels:
+        warn(f"'{args.name}' not registered — nothing to remove")
+        return
+    token = get_api_token()
+    cfg = remote_get(token)
+    hosts = set(labels[args.name])
+    if not args.yes:
+        print(f"Will remove '{args.name}' with route(s):")
+        for r in cfg["ingress"]:
+            if r.get("hostname") in hosts:
+                print(f"  · {r['hostname']} → {r.get('service')}")
+        if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Aborted.")
+            return
+    cfg["ingress"] = [r for r in cfg["ingress"] if r.get("hostname") not in hosts]
+    remote_put(token, cfg)
+    del labels[args.name]
+    save_labels(labels)
+    ok(f"Removed '{args.name}' from remote tunnel {remote_ids()[1]}")
+    if not args.no_sync:
+        print()
+        do_sync(dry_run=False, do_reload=False)
+
+def remote_routes() -> tuple:
+    """({label: [routes]}, [unlabelled routes], tunnel_id) from the remote ingress."""
+    cfg = remote_get(get_api_token())
+    labels = load_labels()
+    owner = {h: name for name, hosts in labels.items() for h in hosts}
+    out, orphans = {name: [] for name in labels}, []
+    for r in cfg["ingress"]:
+        h = r.get("hostname")
+        if not h:
+            continue
+        route = {"hostname": h, "service": r.get("service")}
+        (out[owner[h]] if h in owner else orphans).append(route)
+    return out, orphans, remote_ids()[1]
+
 def cmd_remove(args):
+    if remote_ids():
+        return remote_remove(args)
     blocks = find_blocks(read_config_text())
     if args.name not in blocks:
         warn(f"'{args.name}' not registered — nothing to remove")
@@ -431,29 +671,36 @@ def cmd_remove(args):
         do_sync(dry_run=False, do_reload=not args.no_reload)
 
 def cmd_list(args):
-    text = read_config_text()
-    if not text:
-        die(f"{CONFIG} not found. Run `cft init` first.")
-    blocks = find_blocks(text)
-    out = {}
-    for name, b in blocks.items():
-        out[name] = parse_block_routes(b["body"])
+    if remote_ids():
+        out, orphans, tunnel = remote_routes()
+        tunnel_label = f"{tunnel} (remote)"
+    else:
+        text = read_config_text()
+        if not text:
+            die(f"{CONFIG} not found. Run `cft init` first.")
+        blocks = find_blocks(text)
+        out = {}
+        for name, b in blocks.items():
+            out[name] = parse_block_routes(b["body"])
 
-    # Also pick up any orphan hostnames not in a marker block
-    cfg = yaml.safe_load(text) or {}
-    all_in_blocks = {r["hostname"] for routes in out.values() for r in routes}
-    orphans = []
-    for rule in (cfg.get("ingress") or []):
-        h = rule.get("hostname")
-        if h and h not in all_in_blocks:
-            orphans.append({"hostname": h, "service": rule.get("service")})
+        # Also pick up any orphan hostnames not in a marker block
+        cfg = yaml.safe_load(text) or {}
+        all_in_blocks = {r["hostname"] for routes in out.values() for r in routes}
+        orphans = []
+        for rule in (cfg.get("ingress") or []):
+            h = rule.get("hostname")
+            if h and h not in all_in_blocks:
+                orphans.append({"hostname": h, "service": rule.get("service")})
+        tunnel = cfg.get("tunnel")
+        tunnel_label = tunnel or "(unset)"
 
     if args.json:
-        result = {"services": out, "orphans": orphans, "tunnel": cfg.get("tunnel")}
+        result = {"services": out, "orphans": orphans, "tunnel": tunnel,
+                  "mode": "remote" if remote_ids() else "local"}
         print(json.dumps(result, indent=2))
         return
 
-    info(f"Tunnel: {cfg.get('tunnel', '(unset)')}")
+    info(f"Tunnel: {tunnel_label}")
     if not out and not orphans:
         print("  (no registered services)")
         return
@@ -467,27 +714,36 @@ def cmd_list(args):
             print(f"  · {r['hostname']:<35} → {r['service']}")
 
 def cmd_show(args):
+    if remote_ids():
+        sys.stdout.write(yaml.safe_dump(remote_get(get_api_token()), sort_keys=False))
+        return
     if not CONFIG.exists():
         die(f"{CONFIG} not found.")
     sys.stdout.write(CONFIG.read_text())
 
 def do_sync(dry_run: bool, do_reload: bool):
-    """Reconcile DNS with config.yml. Bidirectional + idempotent."""
-    if not CONFIG.exists():
-        die(f"{CONFIG} not found.")
-    cfg = yaml.safe_load(CONFIG.read_text()) or {}
-    uuid = cfg.get("tunnel")
-    if not uuid or uuid == "REPLACE_WITH_TUNNEL_UUID":
-        die("No valid tunnel UUID in config.yml. Run `cft init` first.")
+    """Reconcile DNS with the ingress (config.yml, or the remote tunnel's). Bidirectional + idempotent."""
+    if remote_ids():
+        token = get_api_token()
+        cfg = remote_get(token)
+        uuid = remote_ids()[1]
+    else:
+        if not CONFIG.exists():
+            die(f"{CONFIG} not found.")
+        cfg = yaml.safe_load(CONFIG.read_text()) or {}
+        uuid = cfg.get("tunnel")
+        if not uuid or uuid == "REPLACE_WITH_TUNNEL_UUID":
+            die("No valid tunnel UUID in config.yml. Run `cft init` first.")
+        token = None
 
     cname_target = f"{uuid}.cfargotunnel.com"
-    wanted = [r["hostname"] for r in (cfg.get("ingress") or []) if r.get("hostname")]
+    wanted = list(dict.fromkeys(r["hostname"] for r in (cfg.get("ingress") or []) if r.get("hostname")))
     if not wanted:
         info("No hostnames in config — nothing to do.")
         return
 
     info(f"Reconciling {len(wanted)} hostname(s) against Cloudflare DNS")
-    token = get_api_token()
+    token = token or get_api_token()
 
     # Resolve zones once per hostname
     zone_cache, zones = {}, {}
@@ -551,8 +807,35 @@ def cmd_reload(args):
     status = reload_cloudflared()
     print(f"cloudflared: {status}")
 
+def service_state() -> Optional[str]:
+    """The cloudflared service state on this machine, or None when there is no service manager we know."""
+    if WINDOWS:
+        r = subprocess.run(["sc.exe", "query", "cloudflared"], capture_output=True, text=True)
+        m = re.search(r"STATE\s*:\s*\d+\s+(\w+)", r.stdout)
+        return m.group(1).lower() if m else "not installed"
+    if shutil.which("systemctl"):
+        r = subprocess.run(["systemctl", "is-active", "cloudflared"], capture_output=True, text=True)
+        return r.stdout.strip() or "unknown"
+    return None
+
 def cmd_status(args):
     info("Cloudflared status")
+    if remote_ids():
+        account, tunnel = remote_ids()
+        t = cf("GET", f"/accounts/{account}/cfd_tunnel/{tunnel}", get_api_token()) or {}
+        conns = t.get("connections") or []
+        health = t.get("status", "unknown")
+        print(f"  Mode:         remote (ingress at Cloudflare)")
+        print(f"  Tunnel:       {t.get('name', '?')} ({tunnel})")
+        color = GREEN if health == "healthy" else (YELLOW if health == "degraded" else RED)
+        print(f"  Health:       {color}{health}{RESET}, {len(conns)} edge connection(s)")
+        state = service_state()
+        if state:
+            color = GREEN if state in ("active", "running") else RED
+            print(f"  Service:      {color}{state}{RESET}")
+        print()
+        cmd_list(argparse.Namespace(json=False))
+        return
     if not CONFIG.exists():
         warn(f"{CONFIG} not found — run `cft init`")
         return
@@ -574,18 +857,46 @@ def cmd_status(args):
                         print(f"    {line}")
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
-    if shutil.which("systemctl"):
-        r = subprocess.run(["systemctl", "is-active", "cloudflared"],
-                           capture_output=True, text=True)
-        state = r.stdout.strip() or "unknown"
-        color = GREEN if state == "active" else (YELLOW if state == "inactive" else RED)
-        print(f"  systemd:      {color}{state}{RESET}")
+    state = service_state()
+    if state:
+        color = GREEN if state in ("active", "running") else (YELLOW if state in ("inactive", "stopped") else RED)
+        print(f"  Service:      {color}{state}{RESET}")
     print()
     cmd_list(argparse.Namespace(json=False))
 
+def remote_edit(args, editor: str):
+    """The remote ingress as YAML in $EDITOR; upload it when it changed and still parses."""
+    token = get_api_token()
+    cfg = remote_get(token)
+    before = yaml.safe_dump(cfg, sort_keys=False)
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as tmp:
+        tmp.write(f"# remote tunnel {remote_ids()[1]} — saved back to Cloudflare when you close the editor\n")
+        tmp.write(before)
+        path = Path(tmp.name)
+    try:
+        subprocess.run([editor, str(path)])
+        try:
+            after = yaml.safe_load(path.read_text()) or {}
+        except yaml.YAMLError as e:
+            die(f"Not valid YAML, nothing uploaded:\n{e}")
+    finally:
+        path.unlink(missing_ok=True)
+    if yaml.safe_dump(after, sort_keys=False) == before:
+        print("No changes.")
+        return
+    if not isinstance(after.get("ingress"), list):
+        die("The YAML has no ingress list, nothing uploaded.")
+    remote_put(token, after)
+    ok(f"Uploaded the ingress of remote tunnel {remote_ids()[1]}")
+    if not args.no_sync:
+        print()
+        do_sync(dry_run=False, do_reload=False)
+
 def cmd_edit(args):
     """Open config.yml in $EDITOR, then sync."""
-    editor = os.environ.get("EDITOR", "vi")
+    editor = os.environ.get("EDITOR", "notepad" if WINDOWS else "vi")
+    if remote_ids():
+        return remote_edit(args, editor)
     if not CONFIG.exists():
         die(f"{CONFIG} not found. Run `cft init` first.")
     before = CONFIG.read_text()
@@ -607,6 +918,10 @@ def make_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("init", help="One-time setup: install cloudflared, create tunnel, systemd service")
     s.add_argument("--name", help="Tunnel name (default: prompts)")
+    s.add_argument("--remote", action="store_true",
+                   help="Adopt a tunnel that runs with --token (made in the dashboard); its ingress lives at Cloudflare")
+    s.add_argument("--account", help="With --remote: the account ID, when the token can't be found")
+    s.add_argument("--tunnel", help="With --remote: the tunnel ID, when the token can't be found")
     s.set_defaults(func=cmd_init)
 
     s = sub.add_parser("add", help="Register a labelled service with one or more routes")
@@ -641,7 +956,7 @@ def make_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("reload", help="SIGHUP cloudflared (no DNS sync)")
     s.set_defaults(func=cmd_reload)
 
-    s = sub.add_parser("status", help="Tunnel and systemd status")
+    s = sub.add_parser("status", help="Tunnel and service status")
     s.set_defaults(func=cmd_status)
 
     s = sub.add_parser("edit", help="$EDITOR on config.yml, then sync")

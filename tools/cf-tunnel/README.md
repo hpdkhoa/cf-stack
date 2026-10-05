@@ -13,6 +13,7 @@ PyYAML and the Cloudflare REST API over stdlib HTTP.
 
 | Command | Action |
 |---|---|
+| `cft init --remote` | Adopt a dashboard tunnel that runs with `--token` (see [Remote tunnels](#remote-tunnels-made-in-the-dashboard-run-with---token)). |
 | `cft init` | One-time setup: ensures cloudflared is installed, creates a tunnel, writes a fresh `~/.cloudflared/config.yml`, asks for an API token (saved to `~/.cloudflared/.env`, chmod 600), and installs a systemd service. |
 | `cft add NAME --route HOST=URL [--route HOST=URL ...]` | Append an ingress block labelled `NAME` with one or more routes, then reconcile DNS. Idempotent — re-running with the same NAME replaces the block in place. |
 | `cft remove NAME` | Strip the `NAME` block from config.yml and delete the matching CNAMEs from Cloudflare. |
@@ -164,11 +165,49 @@ After install:
    └── .env                                            ← API token (chmod 600)
 ```
 
+## Remote tunnels (made in the dashboard, run with `--token`)
+
+A tunnel made in the Zero Trust dashboard runs as `cloudflared tunnel run --token ...`.
+The Windows service installer sets it up this way. Its ingress lives at Cloudflare, not
+in `config.yml`. `cft` manages it through the API:
+
+```bash
+cft init --remote          # finds the token in the cloudflared service, keeps only its IDs
+cft add toanglink --route link.example.com=http://127.0.0.1:8740
+cft status                 # tunnel health, edge connections, the service state
+```
+
+- `cft init --remote` reads the token from the Windows service, the systemd unit, the
+  macOS launch daemon, or `$TUNNEL_TOKEN`. It saves only `CLOUDFLARE_ACCOUNT_ID` and
+  `CLOUDFLARE_TUNNEL_ID` to `.env`, never the token's secret. When it can't find a
+  token, pass `--account ID --tunnel ID`.
+- The API token needs **Account · Cloudflare Tunnel · Edit** besides Zone DNS Edit.
+- The API keeps no comments, so labels live in `~/.cloudflared/cft-labels.json`.
+  Routes made in the dashboard show as unlabelled. `cft remove` never touches them.
+- `cft add` refuses a hostname that another label owns. It takes over an unlabelled
+  route with the same hostname, and prints a warning when it does.
+- Nothing to reload: Cloudflare sends the new ingress to cloudflared within seconds.
+- `cft edit` opens the remote ingress as YAML and uploads it when you close the editor.
+- When both IDs are in `.env`, cft uses the remote tunnel. Remove them to go back to
+  `config.yml`.
+
+## WebSocket services
+
+Route a WebSocket server as `http://`: cloudflared upgrades the connection itself.
+The edge closes a socket after about 100 s of silence, so the service should ping more
+often. `cfd scan` notes WebSocket servers it finds in Go code.
+
+## Windows
+
+`cft` runs on Windows as `python cft ...`, with PyYAML installed (`pip install pyyaml`).
+`cf` starts the tools through Python by itself. On a local-config tunnel, `cft reload`
+restarts the `cloudflared` service, which needs an admin shell.
+
 ## Requirements
 
 | | |
 |---|---|
-| OS | Linux (systemd recommended) or macOS |
+| OS | Linux (systemd recommended), macOS or Windows |
 | Python | 3.8+ |
 | Python deps | PyYAML (install.sh fetches it) |
 | External | `cloudflared` binary (install.sh tells you how; `cft init` checks) |
