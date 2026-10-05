@@ -22,6 +22,7 @@ PyYAML and the Cloudflare REST API over stdlib HTTP.
 | `cft sync [--dry-run] [--no-reload]` | Reconcile DNS with config.yml (bidirectional — adds missing, deletes orphans). Use after editing config.yml by hand. |
 | `cft reload` | SIGHUP cloudflared (no DNS change). |
 | `cft status` | Tunnel UUID, systemd state, registered services. |
+| `cft tunnels` | Every tunnel the API token can see, by account and name, with the one this machine runs marked. Explains a "Tunnel not found". |
 | `cft edit` | Open config.yml in `$EDITOR`, then sync. |
 
 ## Quickstart

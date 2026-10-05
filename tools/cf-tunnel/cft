@@ -15,7 +15,8 @@ Operations:
   cft show                                  cat config.yml
   cft sync [--dry-run] [--no-reload]        reconcile DNS with config
   cft reload                                SIGHUP cloudflared (no DNS sync)
-  cft status                                tunnel + systemd status
+  cft status                                tunnel + service status
+  cft tunnels                               every tunnel the API token sees, by name
   cft edit                                  $EDITOR config.yml, then sync
 
 Config files (all under ~/.cloudflared/):
@@ -817,6 +818,47 @@ def do_sync(dry_run: bool, do_reload: bool):
 def cmd_sync(args):
     do_sync(dry_run=args.dry_run, do_reload=not args.no_reload)
 
+def cmd_tunnels(args):
+    """Every tunnel the API token can see, by account, with the one this machine runs marked."""
+    token = get_api_token()
+    running = find_tunnel_ids()
+    saved = remote_ids()
+    accounts = cf("GET", "/accounts?per_page=50", token) or []
+    if not accounts:
+        die("The API token sees no account. Give it Account · Cloudflare Tunnel · Read (or Edit).")
+    seen = set()
+    for acc in accounts:
+        tunnels = cf("GET", f"/accounts/{acc['id']}/cfd_tunnel?is_deleted=false&per_page=100",
+                     token, missing_ok=True) or []
+        info(f"Account '{acc.get('name', '?')}' ({acc['id']})")
+        if not tunnels:
+            print("  (no tunnels, or the token can't read them here)")
+        for t in tunnels:
+            seen.add((acc["id"], t["id"]))
+            marks = []
+            if running and running == (acc["id"], t["id"]):
+                marks.append("this machine's cloudflared")
+            if saved and saved == (acc["id"], t["id"]):
+                marks.append("saved in .env")
+            status = t.get("status", "?")
+            color = GREEN if status == "healthy" else (YELLOW if status in ("degraded", "inactive") else RED)
+            print(f"  · {t.get('name', '?'):<24} {t['id']}  {color}{status:<9}{RESET} "
+                  f"routes from {t.get('config_src', '?'):<10} {DIM}created {str(t.get('created_at', ''))[:10]}{RESET}"
+                  + (f"  {BOLD}← {', '.join(marks)}{RESET}" if marks else ""))
+        print()
+    for label, ids in (("This machine's cloudflared runs", running), ("The .env names", saved)):
+        if ids and ids not in seen:
+            t = cf("GET", f"/accounts/{ids[0]}/cfd_tunnel/{ids[1]}", token, missing_ok=True)
+            if t and t.get("deleted_at"):
+                warn(f"{label} tunnel {ids[1]}, which was deleted on {t['deleted_at'][:10]}.")
+            elif ids[0] not in {a["id"] for a in accounts}:
+                warn(f"{label} tunnel {ids[1]} in account {ids[0]}, which this API token can't see.\n"
+                     "  Edit the token: Account Resources must include that account.")
+            else:
+                warn(f"{label} tunnel {ids[1]}, which doesn't exist in account {ids[0]}.")
+    if running and saved and running != saved:
+        warn("The .env names a different tunnel than the one this machine runs: rerun `cft init --remote`.")
+
 def cmd_reload(args):
     status = reload_cloudflared()
     print(f"cloudflared: {status}")
@@ -972,6 +1014,9 @@ def make_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("status", help="Tunnel and service status")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("tunnels", help="Every tunnel the API token can see, with the one this machine runs marked")
+    s.set_defaults(func=cmd_tunnels)
 
     s = sub.add_parser("edit", help="$EDITOR on config.yml, then sync")
     s.add_argument("--no-sync", action="store_true")
